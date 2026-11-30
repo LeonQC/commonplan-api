@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,6 +16,7 @@ from app.retrieval.answering import (
 )
 from app.retrieval.agentic import AnswerGrade, EvidenceGrade, ModelUsage, QueryPlan
 from app.retrieval.types import ContextPassage, RetrievalScope, SearchHit
+from app.retrieval.workflow import QueryEmbeddingCache
 from app.schemas import (
     GroundedAnswerResponse,
     HybridRetrievalSearchResponse,
@@ -313,10 +315,10 @@ def test_agentic_answer_exposes_bounded_trace_and_usage(monkeypatch):
     assert result["generation"]["status"] == "answered"
     assert result["generation"]["grounding_status"] == "agent_validated"
     assert result["agent"]["strategy"] == "agentic-answer-langgraph-v3"
-    assert result["agent"]["model_calls"] == 5
-    assert result["agent"]["usage"]["total_tokens"] == 61
+    assert result["agent"]["model_calls"] == 4
+    assert result["agent"]["usage"]["total_tokens"] == 56
     assert [step["node"] for step in result["agent"]["steps"]] == [
-        "plan_query", "execute_tools", "lexical_retrieve", "embed_query",
+        "decide_action", "plan_query", "execute_tools", "retrieval_cache", "lexical_retrieve", "embed_query",
         "vector_retrieve", "fuse_rrf", "expand_context", "rerank_results",
         "merge_evidence", "rerank_evidence",
         "grade_evidence", "generate_answer", "grade_answer",
@@ -400,11 +402,71 @@ def test_hybrid_retrieval_route_is_fail_closed_without_access_token():
     assert response.json()["detail"] == "Authentication required"
 
 
-def test_grounded_answer_route_is_fail_closed_without_access_token():
+@pytest.mark.parametrize("accept", ["application/json", "application/x-ndjson"])
+def test_grounded_answer_route_is_fail_closed_without_access_token(accept):
     response = TestClient(app).post(
         "/api/v1/workspaces/workspace-1/retrieval/answer",
         json={"query": "TA-1"},
+        headers={"Accept": accept},
     )
 
     assert response.status_code == 401
     assert response.json()["detail"] == "Authentication required"
+
+
+def test_embedding_cache_reuses_vectors_but_not_retrieval_results():
+    embedding = FakeEmbeddingProvider()
+    repository = FakeRepository()
+    service = RetrievalService(
+        repository, FakeWorkspaces(["team-a", "team-b"]), embedding,
+        embedding_cache=QueryEmbeddingCache(),
+    )
+    for team_ids in (["team-a"], ["team-a"], ["team-b"]):
+        service.hybrid_search(
+            user(), "workspace-1", query="TA-1", team_ids=team_ids,
+            project_id=None, issue_id=None, limit=5, candidate_limit=20,
+            neighbor_window=0, include_parent=False,
+        )
+    assert embedding.calls == [["TA-1"], ["TA-1"]]
+    assert len(repository.vector_calls) == len(repository.lexical_calls) == 3
+
+
+def test_answer_stream_sends_progress_and_validates_terminal_result(monkeypatch):
+    from fastapi import FastAPI
+    from app import retrieval_routes
+    from app.schemas import GroundedAnswerRequest
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, model, user_id):
+            return user()
+
+    service = RetrievalService(
+        FakeRepository(), FakeWorkspaces(["team-a"]), FakeEmbeddingProvider(),
+        FakeAnswerProvider(), FakeAgenticModel(),
+    )
+    monkeypatch.setattr(settings, "rag_answer_strategy", "agentic")
+    monkeypatch.setattr(retrieval_routes, "SessionLocal", Session)
+    for name in ("get_query_embedding_provider", "get_agentic_answer_model", "get_grounded_answer_provider"):
+        monkeypatch.setattr(retrieval_routes, name, lambda: None)
+    monkeypatch.setattr(retrieval_routes, "get_retrieval_service", lambda *args: service)
+
+    test_app = FastAPI()
+
+    @test_app.get("/")
+    def endpoint():
+        return retrieval_routes.stream_answer(1, "workspace-1", GroundedAnswerRequest(query="hello"))
+
+    response = TestClient(test_app).get("/")
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert response.headers["content-type"] == "application/x-ndjson"
+    assert [(item["node"], item["state"]) for item in events[:-1]] == [
+        ("decide_action", "running"), ("decide_action", "completed"),
+    ]
+    assert events[-1]["type"] == "result"
+    assert events[-1]["data"]["generation"]["status"] == "direct_reply"

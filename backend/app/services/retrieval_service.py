@@ -1,4 +1,5 @@
 from dataclasses import asdict
+import logging
 from time import perf_counter
 from typing import Annotated, Literal
 
@@ -26,10 +27,15 @@ from app.retrieval.agentic import (
 from app.retrieval.types import RetrievalScope, SearchHit
 from app.retrieval.workflow import (
     HybridRetrievalOptions,
+    QueryEmbeddingCache,
     RepositoryHybridRetrievalRuntime,
     run_hybrid_retrieval,
 )
 from app.services.workspace_service import WorkspaceService, WorkspaceServiceDep
+
+
+logger = logging.getLogger(__name__)
+query_embedding_cache = QueryEmbeddingCache()
 
 
 class RetrievalNotFound(Exception):
@@ -54,12 +60,14 @@ class RetrievalService:
         embedding_provider: EmbeddingProvider,
         answer_provider: GroundedAnswerProvider | None = None,
         agentic_model: AgenticAnswerModel | None = None,
+        embedding_cache: QueryEmbeddingCache | None = None,
     ):
         self.repository = repository
         self.workspaces = workspaces
         self.embedding_provider = embedding_provider
         self.answer_provider = answer_provider
         self.agentic_model = agentic_model
+        self.embedding_cache = embedding_cache
 
     def search(
         self,
@@ -145,6 +153,7 @@ class RetrievalService:
         neighbor_window: int,
         include_parent: bool,
         max_citations: int,
+        on_progress=None,
     ) -> dict:
         if self.answer_provider is None:
             raise RetrievalUnavailable("Answer generation is not configured")
@@ -161,6 +170,7 @@ class RetrievalService:
                 neighbor_window=neighbor_window,
                 include_parent=include_parent,
                 max_citations=max_citations,
+                on_progress=on_progress,
             )
         retrieval_started = perf_counter()
         retrieval = self.hybrid_search(
@@ -243,6 +253,7 @@ class RetrievalService:
         neighbor_window: int,
         include_parent: bool,
         max_citations: int,
+        on_progress=None,
     ) -> dict:
         if self.agentic_model is None:
             raise RetrievalUnavailable("Agentic answer generation is not configured")
@@ -268,8 +279,10 @@ class RetrievalService:
                 max_claims=settings.rag_max_claims,
                 max_query_rewrites=settings.rag_max_query_rewrites,
                 max_answer_retries=settings.rag_max_answer_retries,
+                on_progress=on_progress,
             )
         except (httpx.HTTPError, ValueError, AnswerGenerationError) as exc:
+            logger.exception("Agentic answer generation failed")
             raise RetrievalUnavailable("Agentic answer generation is unavailable") from exc
 
         total_ms = (perf_counter() - started) * 1000
@@ -280,7 +293,7 @@ class RetrievalService:
         supported = result.answer_supported and bool(result.draft.claims)
         return {
             "query": query,
-            "answer": render_answer(result.draft) if supported else None,
+            "answer": render_answer(result.draft) if supported else result.direct_reply,
             "claims": [
                 {"text": claim.text, "citation_ids": list(claim.citation_ids)}
                 for claim in result.draft.claims
@@ -289,17 +302,19 @@ class RetrievalService:
             "generation": {
                 "provider": self.agentic_model.provider,
                 "model": self.agentic_model.model,
-                "status": "answered" if supported else "insufficient_evidence",
+                "status": "direct_reply" if result.direct_reply else "answered" if supported else "insufficient_evidence",
                 "grounding_status": "agent_validated" if supported else "not_generated",
                 "grounded": supported,
-                "insufficient_evidence": not supported,
+                "insufficient_evidence": not supported and not result.direct_reply,
                 "timings_ms": {
                     "retrieval": round(retrieval_ms, 2),
                     "generation": round(max(0.0, total_ms - retrieval_ms), 2),
                     "total": round(total_ms, 2),
                 },
             },
-            "retrieval": result.retrieval,
+            "retrieval": result.retrieval or self._empty_hybrid_result(
+                scope, candidate_limit, neighbor_window, include_parent,
+            ),
             "agent": {
                 "strategy": "agentic-answer-langgraph-v3",
                 "final_query": result.final_query,
@@ -376,6 +391,7 @@ class RetrievalService:
                 neighbor_window=neighbor_window,
                 include_parent=include_parent,
             ),
+            embedding_cache=self.embedding_cache,
         )
 
     @staticmethod
@@ -463,6 +479,7 @@ def get_retrieval_service(
 ) -> RetrievalService:
     return RetrievalService(
         repository, workspaces, embedding_provider, answer_provider, agentic_model,
+        embedding_cache=query_embedding_cache,
     )
 
 

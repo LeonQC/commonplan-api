@@ -783,7 +783,7 @@ class AnswerCitationRead(BaseModel):
 class AnswerGenerationRead(BaseModel):
     provider: str
     model: str
-    status: Literal["answered", "evidence_only", "insufficient_evidence"]
+    status: Literal["answered", "evidence_only", "insufficient_evidence", "direct_reply"]
     grounding_status: Literal["citation_validated", "agent_validated", "not_generated"]
     grounded: bool
     insufficient_evidence: bool

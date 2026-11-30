@@ -6,10 +6,14 @@ retrieval repository executes SQL.
 
 ```mermaid
 flowchart TD
-    Q[Question + authorized scope] --> P[Plan query]
+    Q[Question + authorized scope] --> D{Needs workspace knowledge?}
+    D -->|recognized greeting| H[Direct reply, no citations]
+    D -->|workspace question or uncertain| P[Plan query]
     P --> T[Tool Registry]
     T --> K[Internal Knowledge Tool]
-    K --> R[RetrievalGraph: lexical + vector + RRF + context]
+    K --> C{Exact search already run in this answer?}
+    C -->|yes| M
+    C -->|no| R[RetrievalGraph: lexical + vector + RRF + context]
     R --> M[Merge and deduplicate evidence]
     M --> RR[Model rerank]
     RR --> E{Evidence grade}
@@ -42,6 +46,23 @@ The planner may produce at most three queries. Query replans and answer retries 
 `RAG_MAX_QUERY_REWRITES` and `RAG_MAX_ANSWER_RETRIES`. Unknown tool names are rejected. The answer
 grader uses `supported`, `answer_problem`, or `evidence_problem`; the last outcome returns to the
 planner rather than merely regenerating from inadequate evidence.
+
+Clients that send `Accept: application/x-ndjson` receive live `progress` events when
+graph nodes start or finish, optional `heartbeat` events, and one terminal `result`
+or `error` event. Authentication still happens before streaming. Without this Accept
+header the endpoint returns the original JSON response. Disconnecting stops subsequent
+graph stages at the next progress boundary; an in-flight provider call may still finish.
+
+The decision node handles recognized greetings without a model call or retrieval.
+Other questions continue through workspace knowledge search, citation validation, and
+answer grading. The search tool reuses exact lookup results only within the current
+authorized answer. Across requests, a bounded, five-minute process-local cache reuses
+query vectors for the same scope and embedding profile; search results and answers
+are not shared across requests. Semantic caching is not enabled.
+
+In Retrieval Lab, first send `你好` to test the no-tool branch without contacting
+Runpod. Then ask a question about an indexed attachment or issue and observe the
+progress before the final citations appear.
 
 ## Local tests
 

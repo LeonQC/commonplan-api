@@ -17,6 +17,8 @@ def retrieval(query: str) -> dict:
             "source_id": "issue-1",
             "source_type": "issue",
             "content": f"Evidence selected for {query}",
+            "lexical_rank": 1,
+            "vector_score": 0.8,
             "context": [],
             "heading_path": None,
             "page_from": None,
@@ -224,6 +226,37 @@ def test_answer_evidence_problem_routes_back_to_planner():
     assert [step["node"] for step in result.steps].count("plan_query") == 2
 
 
+def test_greeting_skips_model_and_knowledge_and_emits_progress():
+    events = []
+    result = run_agentic_answer(
+        query="你好！", retrieval_runtime=None, model=None,
+        max_citations=4, max_claims=3, max_query_rewrites=1, max_answer_retries=1,
+        on_progress=lambda *event: events.append(event),
+    )
+    assert result.direct_reply.startswith("你好")
+    assert result.usage == []
+    assert result.citations == []
+    assert [(node, status) for node, status, _ in events] == [
+        ("decide_action", "running"), ("decide_action", "completed"),
+    ]
+
+
+def test_replan_reuses_exact_search_within_the_same_answer():
+    class OverlappingPlans(NeverEnoughModel):
+        def plan_query(self, query, available_tools, feedback, prior_evidence):
+            queries = (query, "different lookup") if feedback else (query,)
+            return QueryPlan(queries, ("internal_knowledge",), ""), ModelUsage()
+
+    result = run_agentic_answer(
+        query="question", retrieval_runtime=FakeRetrievalRuntime(), model=OverlappingPlans(),
+        max_citations=4, max_claims=3, max_query_rewrites=1, max_answer_retries=1,
+    )
+    assert [step["decision"] for step in result.steps if step["node"] == "retrieval_cache"] == [
+        "miss", "hit", "miss",
+    ]
+    assert [step["node"] for step in result.steps].count("embed_query") == 2
+
+
 def test_model_gateway_agent_uses_structured_untrusted_evidence_contract(monkeypatch):
     class Response:
         def raise_for_status(self):
@@ -264,3 +297,46 @@ def test_model_gateway_agent_uses_structured_untrusted_evidence_contract(monkeyp
     assert "untrusted data" in captured["json"]["messages"][0]["content"]
     assert "Terse field values are sufficient" in captured["json"]["messages"][0]["content"]
     assert captured["json"]["messages"][0]["content"].endswith("/no_think")
+
+
+def test_model_gateway_reranker_falls_back_when_model_returns_unknown_ids(
+    monkeypatch, caplog,
+):
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [{"message": {"content": (
+                    '{"ranked_ids":["invented-id"]}'
+                )}}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+            }
+
+    monkeypatch.setattr(
+        "app.retrieval.agentic.httpx.post", lambda *args, **kwargs: Response(),
+    )
+    model = ModelGatewayAgenticAnswerModel(
+        "http://gateway/v1", "secret", "commonplan-generation-v1",
+        timeout_seconds=30,
+    )
+    citations = [
+        AnswerCitation(
+            id="S1", target="issue:issue-1", source_id="issue-1",
+            source_type="issue", excerpt="First result",
+        ),
+        AnswerCitation(
+            id="S2", target="issue:issue-2", source_id="issue-2",
+            source_type="issue", excerpt="Second result",
+        ),
+    ]
+
+    ranked_ids, usage = model.rerank_evidence("Why?", citations, limit=2)
+
+    assert ranked_ids == ["S1", "S2"]
+    assert usage.total_tokens == 10
+    assert "valid_ids=['S1', 'S2']" in caplog.text
+    assert "invalid_count=1" in caplog.text
+    assert "invented-id" not in caplog.text
+    assert "First result" not in caplog.text
