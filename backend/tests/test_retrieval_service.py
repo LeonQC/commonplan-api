@@ -431,7 +431,11 @@ def test_embedding_cache_reuses_vectors_but_not_retrieval_results():
     assert len(repository.vector_calls) == len(repository.lexical_calls) == 3
 
 
-def test_answer_stream_sends_progress_and_validates_terminal_result(monkeypatch):
+@pytest.mark.parametrize(("query", "reply_kind", "nodes"), [
+    ("hello", "direct_reply", ["decide_action"]),
+    ("Why was that project delayed?", "clarify", ["decide_action", "plan", "clarify"]),
+])
+def test_answer_stream_sends_progress_and_validates_terminal_result(monkeypatch, query, reply_kind, nodes):
     from fastapi import FastAPI
     from app import retrieval_routes
     from app.schemas import GroundedAnswerRequest
@@ -446,9 +450,13 @@ def test_answer_stream_sends_progress_and_validates_terminal_result(monkeypatch)
         def get(self, model, user_id):
             return user()
 
+    class ClarifyingModel(FakeAgenticModel):
+        def plan_query(self, *args):
+            return QueryPlan((), (), "", action="clarify", missing_input="project"), ModelUsage()
+
     service = RetrievalService(
         FakeRepository(), FakeWorkspaces(["team-a"]), FakeEmbeddingProvider(),
-        FakeAnswerProvider(), FakeAgenticModel(),
+        FakeAnswerProvider(), ClarifyingModel(),
     )
     monkeypatch.setattr(settings, "rag_answer_strategy", "agentic")
     monkeypatch.setattr(retrieval_routes, "SessionLocal", Session)
@@ -460,13 +468,17 @@ def test_answer_stream_sends_progress_and_validates_terminal_result(monkeypatch)
 
     @test_app.get("/")
     def endpoint():
-        return retrieval_routes.stream_answer(1, "workspace-1", GroundedAnswerRequest(query="hello"))
+        return retrieval_routes.stream_answer(1, "workspace-1", GroundedAnswerRequest(query=query))
 
     response = TestClient(test_app).get("/")
     events = [json.loads(line) for line in response.text.splitlines()]
     assert response.headers["content-type"] == "application/x-ndjson"
     assert [(item["node"], item["state"]) for item in events[:-1]] == [
-        ("decide_action", "running"), ("decide_action", "completed"),
+        (node, state) for node in nodes for state in ("running", "completed")
     ]
     assert events[-1]["type"] == "result"
-    assert events[-1]["data"]["generation"]["status"] == "direct_reply"
+    result = events[-1]["data"]
+    assert result["generation"]["status"] == "direct_reply"
+    assert result["generation"]["reply_kind"] == reply_kind
+    assert result["generation"]["grounded"] is False
+    assert result["answer"] and not result["claims"] and not result["citations"]

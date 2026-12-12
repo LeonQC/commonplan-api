@@ -303,6 +303,7 @@ class RetrievalService:
                 "provider": self.agentic_model.provider,
                 "model": self.agentic_model.model,
                 "status": "direct_reply" if result.direct_reply else "answered" if supported else "insufficient_evidence",
+                "reply_kind": result.reply_kind,
                 "grounding_status": "agent_validated" if supported else "not_generated",
                 "grounded": supported,
                 "insufficient_evidence": not supported and not result.direct_reply,

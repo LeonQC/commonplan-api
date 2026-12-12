@@ -7,6 +7,7 @@ from typing import Literal
 Route = Literal["no_tool", "direct_retrieval", "use_internal_knowledge"]
 _GREETINGS = frozenset({"hello", "hi", "hey", "你好", "您好"})
 _ISSUE = r"[a-z][a-z0-9]{1,11}-[0-9]+"
+_ISSUE_REFERENCE = re.compile(rf"\b{_ISSUE}\b", re.IGNORECASE)
 _FIELD = r"title|status|assignee|priority|due date|description"
 _ZH_FIELD = r"标题|状态|负责人|优先级|截止日期|描述"
 _DIRECT_LOOKUPS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
@@ -33,3 +34,7 @@ def choose_initial_route(query: str) -> Route:
         if any(pattern.fullmatch(normalized) for pattern in _DIRECT_LOOKUPS):
             return "direct_retrieval"
     return "use_internal_knowledge"
+
+
+def has_issue_reference(query: str) -> bool:
+    return _ISSUE_REFERENCE.search(query) is not None

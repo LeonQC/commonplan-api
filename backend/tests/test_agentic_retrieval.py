@@ -297,6 +297,55 @@ def test_direct_lookup_falls_back_to_existing_planner_when_evidence_is_insuffici
     assert result.answer_supported
 
 
+@pytest.mark.parametrize(("action", "question", "expected"), [
+    ("direct_reply", "你可以帮我做什么？", "我可以帮你查找"),
+    ("clarify", "那个项目为什么延期？", "请告诉我你指的是哪个项目"),
+])
+def test_planner_no_tool_exits_only_return_controlled_text(monkeypatch, action, question, expected):
+    model = ModelGatewayAgenticAnswerModel("http://gateway/v1", "test", "alias", timeout_seconds=1)
+    calls = []
+
+    def complete(system, payload, max_tokens):
+        calls.append(payload)
+        return {
+            "action": action, "missing_input": "project",
+            "queries": ["never run this"], "tools": ["internal_knowledge"],
+            "reason": "The secret project is delayed.", "answer": "The secret project is delayed.",
+        }, ModelUsage(9, 3, 12)
+
+    monkeypatch.setattr(model, "_complete", complete)
+    result = run_agentic_answer(
+        query=question, retrieval_runtime=None, model=model,
+        max_citations=4, max_claims=3, max_query_rewrites=1, max_answer_retries=1,
+    )
+    assert len(calls) == len(result.usage) == 1
+    assert result.reply_kind == action
+    assert result.direct_reply.startswith(expected)
+    assert result.citations == [] and result.draft.claims == ()
+    assert not result.answer_supported
+    assert "secret project" not in repr(result)
+    assert result.steps[-1]["decision"] == action
+
+
+def test_planner_cannot_bypass_retrieval_for_explicit_issue_question():
+    class IncorrectDirectReplyModel(RewriteThenAnswerModel):
+        def plan_query(self, *args):
+            return QueryPlan((), (), "TA-1 is closed", action="direct_reply"), ModelUsage()
+
+        def grade_evidence(self, query, citations):
+            return EvidenceGrade(True, "supported"), ModelUsage()
+
+    query = "Why did TA-1 fail?"
+    result = run_agentic_answer(
+        query=query, retrieval_runtime=FakeRetrievalRuntime(), model=IncorrectDirectReplyModel(),
+        max_citations=4, max_claims=3, max_query_rewrites=1, max_answer_retries=1,
+    )
+    assert result.direct_reply is None
+    assert result.answer_supported
+    assert [step["query"] for step in result.steps if step["node"] == "lexical_retrieve"] == [query]
+    assert "TA-1 is closed" not in repr(result)
+
+
 def test_replan_reuses_exact_search_within_the_same_answer():
     class OverlappingPlans(NeverEnoughModel):
         def plan_query(self, query, available_tools, feedback, prior_evidence):
