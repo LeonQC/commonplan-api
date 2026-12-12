@@ -1,3 +1,5 @@
+import pytest
+
 from app.retrieval.agentic import (
     AnswerGrade,
     EvidenceGrade,
@@ -7,6 +9,7 @@ from app.retrieval.agentic import (
     run_agentic_answer,
 )
 from app.retrieval.answering import AnswerCitation, AnswerDraft, GroundedClaim
+from app.retrieval.routing import choose_initial_route
 from app.retrieval.workflow import run_hybrid_retrieval
 
 
@@ -239,6 +242,59 @@ def test_greeting_skips_model_and_knowledge_and_emits_progress():
     assert [(node, status) for node, status, _ in events] == [
         ("decide_action", "running"), ("decide_action", "completed"),
     ]
+
+
+@pytest.mark.parametrize("query", [
+    "FDT-1", "FDT-1 的标题是什么？", "what is FDT-1's status?",
+    'Show me the description of project "CommonPlan"',
+])
+def test_single_lookup_routes_directly(query):
+    assert choose_initial_route(query) == "direct_retrieval"
+
+
+@pytest.mark.parametrize("query", [
+    "FDT-1 为什么延期，跟哪个项目的变更有关？",
+    "What is the status of FDT-1 and FDT-2?",
+    "What is the status of FDT-1? Who owns it?",
+    "What is the status of FDT-1 compared with last week?",
+    "Who owns it?", "Hi, what is the status of FDT-1?",
+])
+def test_complex_or_unclear_queries_keep_the_planner(query):
+    assert choose_initial_route(query) == "use_internal_knowledge"
+
+
+def test_direct_lookup_uses_original_query_and_preserves_grounding():
+    class ModelWithoutPlanning(RewriteThenAnswerModel):
+        def plan_query(self, *args):
+            pytest.fail("Initial direct lookup must not call the model planner")
+
+        def grade_evidence(self, query, citations):
+            return EvidenceGrade(True, "supported"), ModelUsage(10, 2, 12)
+
+    query = "FDT-1 的负责人是谁？"
+    result = run_agentic_answer(
+        query=query, retrieval_runtime=FakeRetrievalRuntime(), model=ModelWithoutPlanning(),
+        max_citations=4, max_claims=3, max_query_rewrites=1, max_answer_retries=1,
+    )
+    assert result.final_query == query
+    assert result.steps[0]["decision"] == "direct_retrieval"
+    assert [step["query"] for step in result.steps if step["node"] == "lexical_retrieve"] == [query]
+    assert len(result.usage) == 3
+    assert result.rewrites == 0
+    assert result.answer_supported
+    assert result.draft.claims[0].citation_ids == ("S1",)
+
+
+def test_direct_lookup_falls_back_to_existing_planner_when_evidence_is_insufficient():
+    result = run_agentic_answer(
+        query="Who is assigned to FDT-1?",
+        retrieval_runtime=FakeRetrievalRuntime(), model=RewriteThenAnswerModel(),
+        max_citations=4, max_claims=3, max_query_rewrites=1, max_answer_retries=1,
+    )
+    assert result.steps[0]["decision"] == "direct_retrieval"
+    assert result.rewrites == 1
+    assert result.final_query == "focused retrieval query"
+    assert result.answer_supported
 
 
 def test_replan_reuses_exact_search_within_the_same_answer():

@@ -6,9 +6,10 @@ retrieval repository executes SQL.
 
 ```mermaid
 flowchart TD
-    Q[Question + authorized scope] --> D{Needs workspace knowledge?}
+    Q[Question + authorized scope] --> D{Initial tool route}
     D -->|recognized greeting| H[Direct reply, no citations]
-    D -->|workspace question or uncertain| P[Plan query]
+    D -->|explicit single lookup| T
+    D -->|complex or uncertain| P[Plan query]
     P --> T[Tool Registry]
     T --> K[Internal Knowledge Tool]
     K --> C{Exact search already run in this answer?}
@@ -54,15 +55,19 @@ header the endpoint returns the original JSON response. Disconnecting stops subs
 graph stages at the next progress boundary; an in-flight provider call may still finish.
 
 The decision node handles recognized greetings without a model call or retrieval.
-Other questions continue through workspace knowledge search, citation validation, and
-answer grading. The search tool reuses exact lookup results only within the current
+Explicit single lookups (for example, `What is the status of FDT-1?`) use the original
+question with the authorized internal knowledge tool and skip the initial model planner.
+Complex or unrecognized questions retain the existing planner. If a direct lookup lacks
+evidence, the existing rewrite budget still allows a model replan. Both retrieval routes
+retain citation validation and answer grading. The search tool reuses exact lookup results only within the current
 authorized answer. Across requests, a bounded, five-minute process-local cache reuses
 query vectors for the same scope and embedding profile; search results and answers
 are not shared across requests. Semantic caching is not enabled.
 
-In Retrieval Lab, first send `你好` to test the no-tool branch without contacting
-Runpod. Then ask a question about an indexed attachment or issue and observe the
-progress before the final citations appear.
+In Retrieval Lab, send `你好` to test the no-tool branch without contacting Runpod.
+Then use a known indexed issue key in `What is the status of FDT-1?`; the Understand
+panel should show that retrieval started without a model planner. Ask
+`Why did FDT-1 slip, and which issues did it block?` to exercise the model-planned route.
 
 ## Local tests
 

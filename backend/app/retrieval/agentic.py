@@ -9,6 +9,7 @@ import httpx
 from langgraph.graph import END, START, StateGraph
 
 from app.retrieval.answering import AnswerCitation, AnswerDraft, AnswerGenerationError, GroundedClaim, assemble_citations, validate_draft
+from app.retrieval.routing import Route, choose_initial_route
 from app.retrieval.tools import InternalKnowledgeTool, ToolRegistry, ToolRequest, ToolResult
 from app.retrieval.workflow import HybridRetrievalRuntime
 
@@ -74,6 +75,7 @@ class AgenticAnswerModel(Protocol):
 
 class _State(TypedDict, total=False):
     original_query: str
+    action: Route
     plan: QueryPlan
     plan_attempts: int
     previous_plan_queries: tuple[str, ...]
@@ -230,12 +232,18 @@ def run_agentic_answer(*, query, retrieval_runtime, model, max_citations, max_cl
     cached_searches = {}
 
     def decide_action(state):
-        # This citation-first surface must not answer workspace questions from
-        # model memory. Only unambiguous greetings have a tool-free reply.
-        greeting = state["original_query"].strip().casefold().rstrip("!！.。")
-        if greeting in {"hello", "hi", "hey", "你好", "您好"}:
-            return {"steps": [step("decide_action", "", 0, "no_tool")]}
-        return {"steps": [step("decide_action", "", 0, "use_internal_knowledge")]}
+        question = state["original_query"]
+        action = choose_initial_route(question)
+        steps = [step("decide_action", "", 0, action)]
+        if action == "direct_retrieval":
+            reason = "Explicit single lookup; started retrieval without a model planner."
+            steps.append(step("plan_query", question, 0, "1 query via internal_knowledge", reason))
+            return {
+                "action": action,
+                "plan": QueryPlan((question,), (InternalKnowledgeTool.name,), reason),
+                "steps": steps,
+            }
+        return {"action": action, "steps": steps}
 
     def step(node, query, attempt, decision, detail=None):
         return {"node": node, "query": query, "attempt": attempt, "decision": decision, "detail": detail}
@@ -354,8 +362,9 @@ def run_agentic_answer(*, query, retrieval_runtime, model, max_citations, max_cl
     })
     graph.add_node("retry", lambda s: {"answer_retries": s["answer_retries"] + 1})
     graph.add_edge(START, "decide_action")
-    graph.add_conditional_edges("decide_action", lambda s: s["steps"][-1]["decision"],
-                                {"no_tool": END, "use_internal_knowledge": "plan"})
+    graph.add_conditional_edges("decide_action", lambda s: s["action"], {
+        "no_tool": END, "direct_retrieval": "execute_tools", "use_internal_knowledge": "plan",
+    })
     graph.add_conditional_edges("plan", plan_route, {"execute": "execute_tools", "insufficient": "insufficient"})
     graph.add_edge("execute_tools", "merge_evidence")
     graph.add_edge("merge_evidence", "rerank_evidence"); graph.add_edge("rerank_evidence", "grade_evidence")
@@ -364,7 +373,7 @@ def run_agentic_answer(*, query, retrieval_runtime, model, max_citations, max_cl
     graph.add_conditional_edges("grade_answer", answer_route, {"final": END, "retry": "retry", "replan": "replan", "insufficient": "insufficient"})
     graph.add_edge("retry", "generate"); graph.add_edge("insufficient", END)
     result = graph.compile().invoke({"original_query": query, "plan_attempts": 0, "answer_retries": 0, "steps": [], "usage": [], "retrieval_timings_ms": []})
-    if "plan" not in result:
+    if result["action"] == "no_tool":
         reply = ("你好！我可以帮你查找工作区里的项目、事项或文档。"
                  if query.strip().startswith(("你好", "您好"))
                  else "Hi! Ask me about your workspace’s issues, projects, or documents.")
