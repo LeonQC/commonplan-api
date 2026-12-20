@@ -8,10 +8,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
 from app.auth import CurrentUser
-from app.database import SessionLocal
-from app.models import User
-from app.repositories.retrieval_repository import get_retrieval_repository
-from app.repositories.workspace_repository import get_workspace_repository
+from app.infrastructure.retrieval_session import open_retrieval_session
 from app.schemas import (
     GroundedAnswerRequest,
     GroundedAnswerResponse,
@@ -25,12 +22,7 @@ from app.services.retrieval_service import (
     RetrievalNotFound,
     RetrievalServiceDep,
     RetrievalUnavailable,
-    get_agentic_answer_model,
-    get_grounded_answer_provider,
-    get_query_embedding_provider,
-    get_retrieval_service,
 )
-from app.services.workspace_service import get_workspace_service
 
 
 router = APIRouter(prefix="/api/v1", tags=["retrieval"])
@@ -55,19 +47,7 @@ def stream_answer(user_id, workspace_id, payload):
 
         def run():
             try:
-                # FastAPI closes yield dependencies before streaming on the
-                # pinned version. Own the session for the worker's lifetime.
-                with SessionLocal() as db:
-                    user = db.get(User, user_id)
-                    if not user or user.is_deleted:
-                        raise RetrievalForbidden
-                    service = get_retrieval_service(
-                        get_retrieval_repository(db),
-                        get_workspace_service(get_workspace_repository(db)),
-                        get_query_embedding_provider(),
-                        get_grounded_answer_provider(),
-                        get_agentic_answer_model(),
-                    )
+                with open_retrieval_session(user_id) as (user, service):
                     result = service.answer(
                         user, workspace_id, **payload.model_dump(),
                         on_progress=lambda node, state, steps: emit({

@@ -436,19 +436,10 @@ def test_embedding_cache_reuses_vectors_but_not_retrieval_results():
     ("Why was that project delayed?", "clarify", ["decide_action", "plan", "clarify"]),
 ])
 def test_answer_stream_sends_progress_and_validates_terminal_result(monkeypatch, query, reply_kind, nodes):
+    from contextlib import contextmanager
     from fastapi import FastAPI
     from app import retrieval_routes
     from app.schemas import GroundedAnswerRequest
-
-    class Session:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-        def get(self, model, user_id):
-            return user()
 
     class ClarifyingModel(FakeAgenticModel):
         def plan_query(self, *args):
@@ -459,10 +450,11 @@ def test_answer_stream_sends_progress_and_validates_terminal_result(monkeypatch,
         FakeAnswerProvider(), ClarifyingModel(),
     )
     monkeypatch.setattr(settings, "rag_answer_strategy", "agentic")
-    monkeypatch.setattr(retrieval_routes, "SessionLocal", Session)
-    for name in ("get_query_embedding_provider", "get_agentic_answer_model", "get_grounded_answer_provider"):
-        monkeypatch.setattr(retrieval_routes, name, lambda: None)
-    monkeypatch.setattr(retrieval_routes, "get_retrieval_service", lambda *args: service)
+    @contextmanager
+    def session(user_id):
+        yield user(), service
+
+    monkeypatch.setattr(retrieval_routes, "open_retrieval_session", session)
 
     test_app = FastAPI()
 
