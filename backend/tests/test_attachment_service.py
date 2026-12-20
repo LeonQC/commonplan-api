@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -14,7 +14,7 @@ from app.ingestion.service import IngestionService
 from app.ingestion.knowledge_types import KnowledgeEvent
 from app.models import (
     DocumentIngestion, DocumentPage, EmbeddingProfile, KnowledgeEmbedding, KnowledgeNode,
-    KnowledgeSource, OutboxEvent, User,
+    KnowledgeSource, KnowledgeIndexJob, OutboxEvent, User,
 )
 from app.repositories.attachment_repository import SqlAlchemyAttachmentRepository
 from app.repositories.issue_repository import SqlAlchemyIssueRepository
@@ -29,7 +29,8 @@ from app.services.attachment_service import (
 from app.services.issue_service import IssueService
 from app.services.project_service import ProjectService
 from app.services.workspace_service import WorkspaceService
-from app.events import OutboxEventPublisher
+from app.events import DomainEvent, OutboxEventPublisher
+from app.repositories.knowledge_index_job_repository import KnowledgeIndexJobRepository, SCHEDULED_MARKER
 
 
 class FakeStorage:
@@ -263,3 +264,114 @@ def test_database_record_ingestion_uses_canonical_nodes_and_profiles(context, mo
     assert list(db.scalars(select(KnowledgeNode).where(
         KnowledgeNode.knowledge_source_id == source.id
     ))) == []
+
+
+def test_coalesces_latest_text_and_reuses_embedding_for_metadata(context):
+    db, _, _, _, workspace, _, issue, _ = context
+    jobs = KnowledgeIndexJobRepository(db)
+    start = datetime.now(timezone.utc)
+
+    def edit(description, seconds):
+        issue.description = description
+        issue.version += 1
+        jobs.enqueue(source_type="issue", source_id=issue.id, workspace_id=workspace.id,
+                     operation="upsert", now=start + timedelta(seconds=seconds))
+        db.commit()
+
+    class CountingProvider(LocalHashEmbeddingProvider):
+        calls = 0
+
+        def embed(self, texts):
+            self.calls += 1
+            return super().embed(texts)
+
+    provider = CountingProvider(12)
+    service = KnowledgeIngestionService(KnowledgeRepository(db), provider)
+    edit("Old draft", 0)
+    edit("Second draft", 3)
+    edit("Final searchable text", 6)
+    assert len(list(db.scalars(select(KnowledgeIndexJob)))) == 1
+    assert jobs.claim(now=start + timedelta(seconds=15)) is None
+    claim = jobs.claim(now=start + timedelta(seconds=16))
+    assert claim and service.process_claim(claim, jobs)
+    assert provider.calls == 1
+    node = db.scalars(select(KnowledgeNode)).one()
+    assert "Final searchable text" in node.content and "Second draft" not in node.content
+    node_id = node.id
+    issue.priority = 3
+    edit("Final searchable text", 20)
+    assert service.process_claim(jobs.claim(now=start + timedelta(seconds=30)), jobs)
+    assert provider.calls == 1
+    node = db.scalars(select(KnowledgeNode)).one()
+    assert node.id == node_id and node.node_metadata["priority"] == 3
+    assert db.scalars(select(KnowledgeIndexJob)).first() is None
+
+
+def test_generation_fence_preserves_edit_during_embedding_and_delete(context):
+    db, _, _, _, workspace, _, issue, _ = context
+    jobs = KnowledgeIndexJobRepository(db)
+    start = datetime.now(timezone.utc)
+    def enqueue(seconds, operation="upsert"):
+        jobs.enqueue(source_type="issue", source_id=issue.id, workspace_id=workspace.id,
+                     operation=operation, now=start + timedelta(seconds=seconds))
+        db.commit()
+
+    class EditingProvider(LocalHashEmbeddingProvider):
+        def embed(self, texts):
+            issue.description = "New edit during model call"
+            issue.version += 1
+            enqueue(11)
+            return super().embed(texts)
+
+    enqueue(0)
+    claim = jobs.claim(now=start + timedelta(seconds=10))
+    assert not KnowledgeIngestionService(KnowledgeRepository(db), EditingProvider(12)).process_claim(claim, jobs)
+    assert db.scalars(select(KnowledgeNode)).first() is None
+    service = KnowledgeIngestionService(KnowledgeRepository(db), LocalHashEmbeddingProvider(12))
+    assert service.process_claim(jobs.claim(now=start + timedelta(seconds=22)), jobs)
+    assert "New edit during model call" in db.scalars(select(KnowledgeNode)).one().content
+    issue.archived_at = datetime.now(timezone.utc)
+    enqueue(23, "delete")
+    assert service.process_claim(jobs.claim(now=start + timedelta(seconds=23)), jobs)
+    assert db.scalars(select(KnowledgeNode)).first() is None
+    assert db.scalars(select(KnowledgeSource)).one().status == "deleted"
+
+
+def test_max_wait_lease_recovery_and_failure(context, monkeypatch):
+    db, _, _, _, workspace, _, issue, _ = context
+    jobs = KnowledgeIndexJobRepository(db)
+    monkeypatch.setattr(settings, "knowledge_index_lease_seconds", 20)
+    monkeypatch.setattr(settings, "ingestion_max_attempts", 2)
+    start = datetime.now(timezone.utc)
+    for seconds in range(0, 60, 5):
+        jobs.enqueue(source_type="issue", source_id=issue.id, workspace_id=workspace.id,
+                     operation="upsert", now=start + timedelta(seconds=seconds))
+        db.commit()
+    assert jobs.claim(now=start + timedelta(seconds=59)) is None
+    first = jobs.claim(now=start + timedelta(seconds=60))
+    assert first and jobs.claim(now=start + timedelta(seconds=79)) is None
+    reclaimed = jobs.claim(now=start + timedelta(seconds=80))
+    assert reclaimed and reclaimed.lease_token != first.lease_token
+    assert not jobs.lock_current(first)
+    jobs.fail(reclaimed, ValueError("test"), now=start + timedelta(seconds=80))
+    assert jobs.claim(now=start + timedelta(seconds=81)) is None
+    second = jobs.claim(now=start + timedelta(seconds=82))
+    jobs.fail(second, ValueError("test"), now=start + timedelta(seconds=82))
+    assert jobs.claim(now=start + timedelta(seconds=200)) is None
+    assert db.scalars(select(KnowledgeIndexJob)).one().failed_at is not None
+
+
+def test_business_mutation_outbox_and_dirty_marker_share_transaction(context):
+    db, _, _, _, workspace, _, issue, _ = context
+    publisher = OutboxEventPublisher(SqlAlchemyOutboxRepository(db))
+    event = DomainEvent(workspace.id, "issue", issue.id)
+    publisher.publish(event)
+    db.rollback()
+    assert db.scalars(select(KnowledgeIndexJob)).first() is None
+    assert db.scalars(select(OutboxEvent)).first() is None
+    publisher.publish(event)
+    db.commit()
+    job = db.scalars(select(KnowledgeIndexJob)).one()
+    outbox = db.scalars(select(OutboxEvent)).one()
+    assert job.generation == outbox.id
+    assert outbox.payload["metadata"][SCHEDULED_MARKER] is True

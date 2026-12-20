@@ -7,28 +7,33 @@ retrieval data without coupling API latency to parsing or model availability.
 
 ```text
 Issue/Project/Comment/File mutation
-  -> business row + append-only outbox event, one PostgreSQL transaction
-  -> PostgreSQL WAL -> Debezium -> Redpanda commonplan.knowledge.v1
-  -> ingestion-worker consumes with commonplan-knowledge-indexer-v1
-  -> attachment: object storage -> checksum -> Docling -> HybridChunker
-  -> database source: repository snapshot -> versioned Markdown renderer -> word-window chunker
+  -> business row + append-only outbox event (+ database-source index job), one transaction
+  -> attachment events: WAL -> Debezium -> Redpanda -> worker -> Docling -> HybridChunker
+  -> database jobs: one row per source -> 10s quiet / 60s max wait -> worker checks every 5s
+      -> latest repository snapshot -> Markdown renderer -> word-window chunker
+      -> skip embeddings when rendered content and profile are unchanged
   -> authenticated model client calls commonplan-embedding-v1 on private LiteLLM Gateway
   -> gateway routes only to the pinned TEI/Qwen revision
   -> normalized 1024-dimensional Qwen vectors return to the worker
   -> source-specific parse artifacts plus the canonical knowledge corpus
-  -> repository commit -> Kafka offset commit
+  -> repository commit (attachment: then Kafka offset; database: atomic job completion)
 ```
 
-API requests return before parsing or embeddings run. Consumer-group offsets replace the old database
-lease. Processing is at-least-once: content hashes and versioned source identities make re-delivery
-idempotent. A failing delivery receives bounded exponential retries and is then copied to
-`commonplan.knowledge.dlq.v1`. Delete events remove chunks and retain a source tombstone.
+API requests return before parsing or embeddings run. Attachment processing still uses Kafka offsets
+and the DLQ. For database sources the API atomically inserts/updates a durable index job alongside
+the outbox, preventing a delayed Kafka message from allowing a stale result to commit. New database
+events carry a scheduling marker; the consumer acknowledges rather than scheduling them twice.
+Legacy events without the marker enqueue jobs. The worker's separate scheduler claims only due rows
+with `FOR UPDATE SKIP LOCKED` and releases its transaction before calling the model. Generation
+and lease tokens fence stale workers. Failed jobs retry with bounded backoff and remain visible in
+the job table after exhausting attempts. A subsequent edit reactivates the job.
 
 ## Tables
 
 | Table | Responsibility |
 | --- | --- |
 | `outbox_events` | Append-only transaction bridge captured from WAL by Debezium; no delivery status is updated here |
+| `knowledge_index_jobs` | One pending generation per database source; due/deadline, lease token/generation, retries and terminal failure. Successful jobs are removed atomically with index publication. |
 | `document_ingestions` | One current pipeline result per file, including checksum, parser/chunker versions, canonical source and active embedding profile |
 | `document_pages` | Parent-page text used to expand the context around a matching chunk |
 | `knowledge_sources` | Canonical identity, version, lifecycle, content hash and ACL scope for attachments and database records |
@@ -40,6 +45,11 @@ Comments are ingested independently from their Issue, and Project Updates indepe
 Project. This avoids re-embedding an entire aggregate for one small edit. Parent scope is retained in
 metadata and denormalized `workspace_id`, `team_id`, `issue_id`/`project_id` columns so later retrieval can
 apply authorization in the same query that selects candidates.
+Online retrieval also checks current parent scope and deletion status; a stale indexed node cannot
+grant access to a removed/moved source. Ordinary text edits are eventually consistent.
+
+See [coalesced indexing runbook](../implementation/knowledge-index-coalescing.md) for the schema,
+configuration, rollout and verification steps.
 
 `knowledge_nodes` is deliberately source-agnostic. Today the worker writes text `chunk` nodes. The
 same table can later represent a document/section/chunk parent-child hierarchy or non-text nodes

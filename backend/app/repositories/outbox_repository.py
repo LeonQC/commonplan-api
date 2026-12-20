@@ -5,6 +5,9 @@ from sqlalchemy.orm import Session
 
 from app.database import DbSession
 from app.models import OutboxEvent
+from app.repositories.knowledge_index_job_repository import (
+    DATABASE_SOURCE_TYPES, SCHEDULED_MARKER, KnowledgeIndexJobRepository,
+)
 
 
 class OutboxRepository(Protocol):
@@ -22,6 +25,14 @@ class SqlAlchemyOutboxRepository:
         self, *, event_id: str, workspace_id: str, aggregate_type: str,
         aggregate_id: str, event_type: str, partition_key: str, payload: dict,
     ) -> None:
+        if aggregate_type in DATABASE_SOURCE_TYPES and event_type in {
+            "knowledge.source.upserted", "knowledge.source.deleted",
+        }:
+            KnowledgeIndexJobRepository(self.db).enqueue(
+                source_type=aggregate_type, source_id=aggregate_id,
+                workspace_id=workspace_id, operation=payload["operation"], generation=event_id,
+            )
+            payload = {**payload, "metadata": {**payload.get("metadata", {}), SCHEDULED_MARKER: True}}
         self.db.add(OutboxEvent(
             id=event_id,
             workspace_id=workspace_id,

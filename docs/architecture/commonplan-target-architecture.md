@@ -40,13 +40,14 @@ select Redpanda Cloud, Confluent, Aiven or MSK through connection configuration.
 depend only on an `EventPublisher` whose current implementation appends to the caller's database
 transaction; they never hold broker clients or perform dual writes.
 
-The outbox is append-only. Delivery attempts and progress belong to broker consumer offsets, retry
-logic and a DLQ. At-least-once delivery is handled through source versions, content hashes and unique
-source/chunk identities.
+The outbox is append-only. Attachment delivery uses broker offsets, retries and a DLQ.
+Database-source updates also mark a durable per-source index job in the business transaction;
+an independent loop in the worker merges rapid edits and calculates only the latest state.
+Generation/lease fencing, content hashes and unique source/chunk identities make publication safe.
 
 ### 5. Add RAG with explicit application, data, and model-runtime boundaries
 
-- **Ingestion & Background Workers**: consume durable Kafka index events; load original objects and
+- **Ingestion & Background Workers**: consume durable Kafka index events and due database index jobs; load original objects and
   authoritative database records through repositories; parse or render,
   normalize, chunk, embed, version, and upsert full-text/vector indexes; retry idempotently.
 - **AI/RAG Service**: accept an already-authorized user/workspace/team context from Business API;

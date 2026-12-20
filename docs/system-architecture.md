@@ -76,12 +76,13 @@ flowchart LR
     guard -->|Fetch and cache public keys| jwks
     guard --> policies
     policies --> domain
-    domain --> appdb
+    domain -->|Business state + dirty index job| appdb
     domain --> redis
     domain --> objectstore
     appdb -->|Committed append-only outbox + WAL| debezium[Debezium CDC]
     debezium --> redpanda[Redpanda / Kafka protocol]
-    redpanda -->|Knowledge consumer group| worker
+    redpanda -->|Attachment events / legacy jobs| worker
+    appdb -->|Indexed due-job query| worker
     worker -->|Read source bytes| objectstore
     worker --> docling
     docling -->|Authenticated stable alias| gateway
@@ -121,10 +122,11 @@ does not retain password hashes, provider subjects, or refresh-token ledger rows
 
 ```mermaid
 flowchart LR
-    mutation[File or database entity mutation] -->|one transaction| durable[(business row + append-only outbox)]
+    mutation[File or database entity mutation] -->|one transaction| durable[(business row + outbox + DB index job)]
     durable -->|PostgreSQL WAL| debezium[Debezium CDC]
     debezium --> broker[Redpanda knowledge topic]
-    broker -->|consumer group| worker[Knowledge worker]
+    broker -->|Attachment events / legacy scheduling| worker[Knowledge worker]
+    durable -->|Coalesced due jobs| worker
     worker -->|attachment: verify SHA-256 and read| objects[(Private object storage)]
     worker --> parse[Docling or database Markdown renderer]
     parse --> chunk[Qwen-tokenized HybridChunker]

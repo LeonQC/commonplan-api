@@ -49,9 +49,10 @@ small Markdown, text, PDF, CSV, JSON, DOCX, XLSX, PPTX, or image file. Upload co
 file and its `knowledge.source.upserted` outbox event in one transaction. The worker handles
 parsing and embeddings asynchronously.
 
-Creating or editing an Issue, Project or Comment follows the same broker path without Docling. The
-worker loads the authoritative record through `KnowledgeRepository`, renders canonical Markdown and
-writes `knowledge_sources`, `knowledge_nodes`, and `knowledge_embeddings`.
+Creating or editing an Issue, Project or Comment also writes one coalesced `knowledge_index_jobs`
+row in the same transaction. After the quiet window the worker loads the authoritative record
+through `KnowledgeRepository`, renders canonical Markdown and writes `knowledge_sources`,
+`knowledge_nodes`, and `knowledge_embeddings`. See [coalesced indexing](knowledge-index-coalescing.md).
 
 The authenticated status endpoint is:
 
@@ -118,6 +119,8 @@ After fixing a transient worker/configuration problem, replay the DLQ record to
 `commonplan.knowledge.v1`, or edit/upload the source again to create a newer event. Consumer offsets
 and lag are visible with `rpk group describe commonplan-knowledge-indexer-v1`; outbox rows are
 append-only and are never manually changed back to `pending`.
+Database-source failures are instead recorded in `knowledge_index_jobs`; a fresh edit schedules a
+new generation. Inspect `failed_at` and `error_code` rather than replaying a marked event.
 
 ## 5. Verify the gateway alias
 
