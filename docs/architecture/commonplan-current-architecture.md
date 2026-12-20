@@ -1,6 +1,7 @@
 # CommonPlan current system architecture
 
-![CommonPlan current system architecture](commonplan-current-architecture.png)
+[Open the current system architecture diagram (HTML)](commonplan-current-architecture.html).
+The PNG is a historical snapshot; use the HTML and the workflow below for current behavior.
 
 This is the code-backed current-state architecture after the KEY-11 ingestion foundation. It is
 intentionally different from the target design: CommonPlan now has local/S3-compatible attachment
@@ -27,7 +28,7 @@ claiming any tool integration is complete.
 | Auth Service | Independent FastAPI deployable on port 8001. Owns credentials, Google identity linking, access-token signing, JWKS, refresh rotation, and login throttling. |
 | Debezium CDC | Independent Kafka Connect process. Reads committed inserts from the append-only outbox through PostgreSQL `pgoutput`; it never queries product tables. |
 | Redpanda | Kafka-compatible durable event broker. Owns topics, consumer-group offsets, replay and the dead-letter stream. Local development uses one node; production can use any Kafka-compatible managed provider. |
-| Ingestion Worker | Separate Kafka consumer process with a due-job scheduler thread. Attachments use the consumer directly; database-source mutations coalesce in durable index jobs, then load/render/chunk/embed the latest state. |
+| Ingestion Worker | Separate Kafka consumer process with a due-job scheduler thread. The scheduler dispatches coalesced database-source index requests through the outbox; the consumer processes both attachments and due requests. |
 | LiteLLM Gateway | Private OpenAI-compatible service on port 4000. Authenticates model clients and maps `commonplan-embedding-v1` to the pinned physical embedding profile. With the R4 Runpod configuration selected, `commonplan-generation-v1` maps to the account-owned Runpod endpoint without exposing its key to the API or browser. |
 | Retrieval + agentic answer workflow | Runs inside Business API for R4. After API authentication and scope derivation, LangGraph explicitly coordinates PostgreSQL lexical retrieval, query embedding, pgvector retrieval, RRF, repository context expansion, PostgreSQL-score reranking, citation assembly, evidence grading, at most one query rewrite, cited generation, answer grading, and at most one retry. It owns orchestration, not database access or model credentials. |
 
@@ -73,15 +74,16 @@ Compose uses one physical PostgreSQL server with two databases and independent A
 5. Resource policies then enforce workspace membership, Team membership/role, and resource ownership.
 6. Services and optional operators call repository protocols. Only repository implementations access
    SQLAlchemy or PostgreSQL; architecture tests enforce this boundary.
-7. Every indexable mutation writes product state and a `knowledge.source.*` outbox row in the same
-   transaction. Database-source mutations additionally upsert a per-source index job in that
-   transaction. The service-facing `EventPublisher` never calls Kafka.
+7. Attachments commit product state and a `knowledge.source.*` outbox row. Structured sources
+   commit product state and a per-source index job, without emitting a redundant source event.
+   The scheduler checks due jobs every five seconds and commits the dispatch ID and
+   `knowledge.index.requested` outbox row together. Neither Business API nor scheduler directly calls Kafka.
 8. Debezium tails PostgreSQL WAL and routes committed outbox inserts to
    `commonplan.knowledge.v1` in Redpanda. The worker consumes with a durable consumer group.
-9. Attachment events take the Docling path and commit the offset after processing. Structured-source
-   events acknowledge the durable job (legacy events enqueue it); the scheduler claims due jobs
-   every five seconds and indexes the latest authoritative snapshot. Both paths use the same model
-   alias. Attachment failures use the Kafka DLQ; database jobs retain bounded retry state.
+9. Attachment events take the Docling path; index-request events validate the current generation and
+   dispatch, then claim a compute lease and index the latest authoritative snapshot. Both paths
+   use the same model alias and ACK after processing; failed database generations retain durable
+   retry state and terminal failures use the Kafka DLQ. Legacy source events remain compatible.
 10. In R4, Business API derives the authorized scope before entering LangGraph. The graph then runs
     explicit lexical, embedding, vector, RRF, context-expansion, PostgreSQL-score reranking and
     citation nodes. Agentic mode continues by grading evidence, optionally rewriting and repeating

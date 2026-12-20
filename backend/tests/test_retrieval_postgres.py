@@ -57,16 +57,17 @@ def test_durable_index_jobs_claim_different_rows_with_skip_locked():
             locked.scalar(select(KnowledgeIndexJob).where(
                 KnowledgeIndexJob.source_id == first_id).with_for_update())
             repo = KnowledgeIndexJobRepository(worker)
-            claim = repo.claim(now=now + timedelta(seconds=65))
+            event = repo.dispatch_due(now=now + timedelta(seconds=65))
+            claim = repo.claim_dispatched(event, now=now + timedelta(seconds=65))
             assert claim and claim.source_id == second_id
-            assert repo.claim(now=now + timedelta(seconds=66)) is None
+            assert repo.dispatch_due(now=now + timedelta(seconds=66)) is None
             KnowledgeIndexJobRepository(mutation).enqueue(
                 source_type="issue", source_id=second_id, workspace_id=workspace_id,
                 operation="upsert", now=now + timedelta(seconds=67))
             mutation.commit()
             assert not repo.lock_current(claim)
             locked.rollback()
-            assert repo.claim(now=now + timedelta(seconds=68)).source_id == first_id
+            assert repo.dispatch_due(now=now + timedelta(seconds=68)).source_id == first_id
     finally:
         with Session(engine) as cleanup:
             workspace = cleanup.get(Workspace, workspace_id)

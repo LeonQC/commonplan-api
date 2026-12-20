@@ -6,34 +6,34 @@ retrieval data without coupling API latency to parsing or model availability.
 ## Runtime flow
 
 ```text
-Issue/Project/Comment/File mutation
-  -> business row + append-only outbox event (+ database-source index job), one transaction
-  -> attachment events: WAL -> Debezium -> Redpanda -> worker -> Docling -> HybridChunker
-  -> database jobs: one row per source -> 10s quiet / 60s max wait -> worker checks every 5s
-      -> latest repository snapshot -> Markdown renderer -> word-window chunker
+Attachment mutation -> business row + append-only source event, one transaction
+Issue/Project/Comment mutation -> business row + index job, one transaction
+  -> 10s quiet / 60s max wait -> scheduler checks every 5s
+  -> dispatch ID + knowledge.index.requested outbox event, one transaction
+Both events -> WAL -> Debezium -> Redpanda -> consumer
+  -> attachment: Docling -> HybridChunker
+  -> database: claim current generation -> latest snapshot -> Markdown renderer -> word-window
       -> skip embeddings when rendered content and profile are unchanged
   -> authenticated model client calls commonplan-embedding-v1 on private LiteLLM Gateway
   -> gateway routes only to the pinned TEI/Qwen revision
   -> normalized 1024-dimensional Qwen vectors return to the worker
   -> source-specific parse artifacts plus the canonical knowledge corpus
-  -> repository commit (attachment: then Kafka offset; database: atomic job completion)
+  -> repository commit (database includes atomic job completion) -> Kafka offset ACK
 ```
 
-API requests return before parsing or embeddings run. Attachment processing still uses Kafka offsets
-and the DLQ. For database sources the API atomically inserts/updates a durable index job alongside
-the outbox, preventing a delayed Kafka message from allowing a stale result to commit. New database
-events carry a scheduling marker; the consumer acknowledges rather than scheduling them twice.
-Legacy events without the marker enqueue jobs. The worker's separate scheduler claims only due rows
-with `FOR UPDATE SKIP LOCKED` and releases its transaction before calling the model. Generation
-and lease tokens fence stale workers. Failed jobs retry with bounded backoff and remain visible in
-the job table after exhausting attempts. A subsequent edit reactivates the job.
+API requests return before parsing or embeddings run. Structured mutations write only a per-source
+job beside business state, without emitting a redundant source event. The scheduler claims due rows
+with `FOR UPDATE SKIP LOCKED` and appends one dispatch event atomically with the dispatch ID.
+Both paths use the Kafka consumer, offsets, retries and DLQ. Generation/dispatch/lease identities
+fence stale workers. The consumer retains terminal job state; a subsequent edit reactivates the
+job. Legacy source events remain compatible.
 
 ## Tables
 
 | Table | Responsibility |
 | --- | --- |
 | `outbox_events` | Append-only transaction bridge captured from WAL by Debezium; no delivery status is updated here |
-| `knowledge_index_jobs` | One pending generation per database source; due/deadline, lease token/generation, retries and terminal failure. Successful jobs are removed atomically with index publication. |
+| `knowledge_index_jobs` | One pending generation per database source; due/deadline, dispatch ID/time, lease token/generation, retries and terminal failure. Successful jobs are removed atomically with index publication. |
 | `document_ingestions` | One current pipeline result per file, including checksum, parser/chunker versions, canonical source and active embedding profile |
 | `document_pages` | Parent-page text used to expand the context around a matching chunk |
 | `knowledge_sources` | Canonical identity, version, lifecycle, content hash and ACL scope for attachments and database records |

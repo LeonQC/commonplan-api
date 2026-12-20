@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.database import DbSession
 from app.models import OutboxEvent
 from app.repositories.knowledge_index_job_repository import (
-    DATABASE_SOURCE_TYPES, SCHEDULED_MARKER, KnowledgeIndexJobRepository,
+    DATABASE_SOURCE_TYPES, KnowledgeIndexJobRepository,
 )
 
 
@@ -32,7 +32,9 @@ class SqlAlchemyOutboxRepository:
                 source_type=aggregate_type, source_id=aggregate_id,
                 workspace_id=workspace_id, operation=payload["operation"], generation=event_id,
             )
-            payload = {**payload, "metadata": {**payload.get("metadata", {}), SCHEDULED_MARKER: True}}
+            # Database sources already have a durable generation in this
+            # transaction. Only the scheduler publishes the due index event.
+            return
         self.db.add(OutboxEvent(
             id=event_id,
             workspace_id=workspace_id,

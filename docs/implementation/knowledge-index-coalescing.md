@@ -11,12 +11,14 @@ CDC → Kafka → Docling flow.
 
 ```mermaid
 flowchart TD
-    edit[Business mutation] --> tx[(Business row + outbox + one dirty job)]
-    tx --> cdc[Debezium / Kafka]
-    cdc --> consumer[Attachment consumer / legacy event scheduling]
+    edit[Business mutation] --> tx[(Business row + one dirty job)]
     tx --> due[Due-job scheduler thread]
-    due --> claim[Claim with SKIP LOCKED and commit]
-    claim --> read[Load latest source via repository]
+    due --> dispatch[(Dispatch ID + index requested outbox event)]
+    dispatch --> cdc[Debezium / Kafka]
+    cdc --> consumer[Ingestion consumer]
+    consumer --> claim{Current generation and dispatch?}
+    claim -->|no| ack[ACK stale / completed event]
+    claim -->|yes| read[Claim lease; load latest source]
     read --> digest{Same rendered content and embedding profile?}
     digest -->|yes| meta[Refresh version / scope / metadata]
     digest -->|no| model[Chunk and embed through model gateway]
@@ -24,22 +26,29 @@ flowchart TD
     model --> fence
     fence -->|yes| publish[Atomic index publication + delete job]
     fence -->|no| retain[Keep newer pending job]
+    publish --> ackDone[ACK after commit]
+    retain --> ackDone
+    model -.->|failure| retry[Consumer retry; terminal failure + DLQ]
 ```
 
-The source job is created beside the outbox in the **same business transaction**. This is an
-intentional refinement of a consumer-only debounce: a new committed mutation invalidates an
-in-flight result even if its Kafka message is delayed. Each new event carries a
-`metadata.index_job_scheduled` marker. The consumer acknowledges marked events and schedules
-older/unmarked messages for backward compatibility. Replays may schedule an extra check, but
-matching content/profile avoids a repeated model call. The event stream is not removed.
+For database sources, the dirty job is upserted in the **same business transaction** as the record.
+No redundant `knowledge.source.upserted` or `knowledge.source.deleted` event is appended for
+new structured mutations. At the quiet/deadline boundary, the scheduler records a dispatch ID and
+appends exactly one `knowledge.index.requested` event to the transactional outbox. Debezium routes
+it to the existing Kafka knowledge topic. Only the consumer calls the ingestion service.
+
+Attachment mutations still append their original source events immediately. Previously queued
+structured events with `metadata.index_job_scheduled` are ACKed; older unmarked events can
+create a job only if one does not already exist. This compatibility path never overrides a
+newer transactionally scheduled generation.
 
 ## Scheduler and schema
 
 `app.ingestion.worker` starts an additional thread in the existing ingestion worker process.
-It checks the indexed due rows every five seconds (`threading.Event.wait`), drains at most 20
-jobs per pass, one at a time, with a dedicated SQLAlchemy session per job. No full-table scan of
-issues/projects, no Redis timers, and no new container or cron service. Attachments continue on
-the original consumer path. Configuration:
+It checks the indexed due rows every five seconds (`threading.Event.wait`) and dispatches up to 20
+jobs per pass, one short transaction each. It does not load or embed business content. The
+existing Kafka consumer processes both due index requests and attachment events. No full-table
+scan, Redis timers, extra container, or cron service. Configuration:
 
 | Environment variable | Default | Purpose |
 | --- | ---: | --- |
@@ -49,24 +58,28 @@ the original consumer path. Configuration:
 | KNOWLEDGE_INDEX_LEASE_SECONDS | 1800 | Reclaim after worker death; size for worst-case model duration |
 | INGESTION_MAX_ATTEMPTS | 5 | Terminal failure threshold |
 
-The maximum wait limits readiness, not end-to-end indexing latency. An idle worker normally
-claims within another poll interval; backlog, a running job and model latency add delay.
+The maximum wait limits readiness, not end-to-end indexing latency. An available scheduler
+normally dispatches within another poll interval; CDC/broker lag, an active lease and model latency
+add delay.
 
 `knowledge_index_jobs` uses a composite primary key, a partial index on due time for non-failed
-jobs, and a workspace FK. The latest generation is an event UUID, not a business-version counter
+jobs, and a workspace FK. The latest generation is a mutation UUID, not a business-version counter
 (project child edits may not increment the parent's version). The first pending timestamp,
 deadline and due timestamp persist the window; lease token/generation and expiration identify
-the worker; attempts, failed_at and error_code record durable retries. A new edit while a job
-is running starts a fresh window; subsequent edits extend it only to the maximum deadline.
+the consumer; dispatch_id/dispatched_at identify the committed outbox message. Attempts,
+failed_at and error_code record durable retries. A new edit after dispatch or during computation
+starts a fresh window; subsequent edits extend it only to the maximum deadline.
 
-Claiming uses a short transaction, commits the lease, then reads source data and releases that
-read transaction before computation. At publication, the repository locks and checks the
-generation/token again. The index and pending-job removal commit together. A superseded
-worker releases only its own lease, never deleting a newer generation. Expired leases can be
-reclaimed; duplicate computations after expiry are possible but the old token cannot publish.
-On temporary failure the job retries with exponential backoff (capped at 60 seconds); terminal
-failure remains inspectable until a new mutation resets it. No model call is part of an API
-transaction. All database access stays in repositories.
+Dispatch uses `FOR UPDATE SKIP LOCKED` and atomically commits the dispatch ID and outbox row.
+The consumer validates the event ID and generation, commits a compute lease, then loads the
+latest source through the repository and releases the read transaction before model calls. At
+publication it checks the generation and lease token again. Index publication and job removal
+are atomic; the Kafka offset is committed only after successful processing. Superseded or
+completed deliveries are ACKed without recomputation. An expired processing lease allows the
+scheduler to dispatch a replacement event, fencing the old token; an event just waiting in
+Kafka is not dispatched repeatedly. Consumer retries use bounded exponential backoff and
+persist attempts. Terminal failures remain in the ledger and go to the Kafka DLQ. A new mutation
+reactivates a failed source. All database access stays in repositories.
 
 For ordinary updates, the last completed index remains searchable until replacement.
 The content hash, renderer/chunker config and embedding profile decide reuse; pure filter
@@ -79,7 +92,7 @@ retrieval queries; an answer already in flight may already have fetched evidence
 
 ## Verify locally
 
-1. Stop the old ingestion worker before migration (avoid a mixed fleet doing eager indexing).
+1. Stop the old API and ingestion worker before migration (avoid mixed dispatch semantics).
    Apply `alembic upgrade head`, then start the new API and ingestion worker.
    Do not downgrade while pending jobs exist unless their loss/re-indexing has been planned.
 2. Edit an existing issue description several times quickly. In the browser Network view,
@@ -90,9 +103,15 @@ retrieval queries; an answer already in flight may already have fetched evidence
 
 ```sql
 SELECT source_type, source_id, generation, first_pending_at, due_at,
-       deadline_at, lease_until, attempts, failed_at, error_code
+       deadline_at, dispatch_id, dispatched_at, lease_until, attempts, failed_at, error_code
 FROM knowledge_index_jobs
 ORDER BY due_at;
+
+SELECT event_type, aggregate_type, aggregate_id,
+       payload->'metadata'->>'generation' AS generation, created_at
+FROM outbox_events
+WHERE event_type = 'knowledge.index.requested'
+ORDER BY created_at DESC LIMIT 20;
 
 SELECT s.source_type, s.source_id, s.source_version, s.indexed_at,
        s.status, n.ordinal, n.content
@@ -103,10 +122,11 @@ ORDER BY s.indexed_at DESC, n.ordinal;
 ```
 
 Once the job succeeds it disappears and the indexed text contains the final draft.
-Use `docker compose logs -f ingestion-worker` to see indexed/superseded jobs.
-For a controlled manual test, `python -m app.ingestion.worker --index-once` processes one
-already-due job without connecting to Kafka. The existing `--once` option consumes one
-broker event only. Attachment logs and DLQ behavior are unchanged.
+Use `docker compose logs -f ingestion-worker` to see dispatched/indexed/superseded jobs.
+For a controlled manual test, `python -m app.ingestion.worker --dispatch-once` appends one
+already-due request to the outbox (the previous `--index-once` alias now also dispatches only).
+The normal consumer must be running for embeddings to complete. `--once` consumes one broker
+event only. Attachment logs and DLQ behavior are unchanged.
 
 Test rapid updates, edit during model execution, worker lease recovery, failed-job retry,
 metadata-only change and deletion independently before deploying.

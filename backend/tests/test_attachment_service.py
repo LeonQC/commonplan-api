@@ -13,7 +13,10 @@ from app.ingestion.embeddings import LocalHashEmbeddingProvider
 from app.ingestion.knowledge_service import KnowledgeIngestionService
 from app.ingestion.parsers import ParserRegistry
 from app.ingestion.service import IngestionService
-from app.ingestion.knowledge_types import KnowledgeEvent
+from app.ingestion.knowledge_types import INDEX_REQUEST_EVENT, KnowledgeEvent
+from app.ingestion.worker import process_index_request
+from app.ingestion import worker
+from app.infrastructure.event_bus import decode_knowledge_event
 from app.models import (
     DocumentIngestion, DocumentPage, EmbeddingProfile, KnowledgeEmbedding, KnowledgeNode,
     KnowledgeSource, KnowledgeIndexJob, OutboxEvent, User,
@@ -32,7 +35,7 @@ from app.services.issue_service import IssueService
 from app.services.project_service import ProjectService
 from app.services.workspace_service import WorkspaceService
 from app.events import DomainEvent, OutboxEventPublisher
-from app.repositories.knowledge_index_job_repository import KnowledgeIndexJobRepository, SCHEDULED_MARKER
+from app.repositories.knowledge_index_job_repository import KnowledgeIndexJobRepository, IndexJobExhausted
 from app.repositories.retrieval_repository import SqlAlchemyRetrievalRepository
 from app.retrieval.types import RetrievalScope
 
@@ -125,16 +128,23 @@ def test_new_issue_and_comment_are_indexed_and_retrievable(context, monkeypatch)
     monkeypatch.setattr(settings, "ingestion_chunk_overlap_tokens", 2)
     provider = LocalHashEmbeddingProvider(12)
     jobs = KnowledgeIndexJobRepository(db)
-    service = KnowledgeIngestionService(KnowledgeRepository(db), provider)
     due = datetime.now(timezone.utc) + timedelta(minutes=2)
+    assert db.scalars(select(OutboxEvent)).first() is None
     indexed = set()
     for _ in range(2):
-        claim = jobs.claim(now=due)
-        assert claim is not None
-        assert service.process_claim(claim, jobs)
-        indexed.add(claim.source_id)
+        event = jobs.dispatch_due(now=due)
+        assert event is not None
+        persisted = db.get(OutboxEvent, event.event_id)
+        assert persisted.event_type == INDEX_REQUEST_EVENT
+        assert db.scalars(select(KnowledgeSource).where(
+            KnowledgeSource.source_id == event.source_id
+        )).first() is None
+        delivery = decode_knowledge_event(persisted.payload)
+        process_index_request(delivery, jobs, KnowledgeRepository(db), provider)
+        process_index_request(delivery, jobs, KnowledgeRepository(db), provider)  # broker replay
+        indexed.add(event.source_id)
     assert indexed == {issue_id, comment_id}
-    assert jobs.claim(now=due) is None
+    assert jobs.dispatch_due(now=due) is None
 
     sources = list(db.scalars(select(KnowledgeSource).where(
         KnowledgeSource.source_id.in_(indexed)
@@ -338,6 +348,11 @@ def test_database_record_ingestion_uses_canonical_nodes_and_profiles(context, mo
     ))) == []
 
 
+def dispatch_and_claim(jobs, *, now):
+    event = jobs.dispatch_due(now=now)
+    return jobs.claim_dispatched(event, now=now) if event else None
+
+
 def test_coalesces_latest_text_and_reuses_embedding_for_metadata(context):
     db, _, _, _, workspace, _, issue, _ = context
     jobs = KnowledgeIndexJobRepository(db)
@@ -363,8 +378,8 @@ def test_coalesces_latest_text_and_reuses_embedding_for_metadata(context):
     edit("Second draft", 3)
     edit("Final searchable text", 6)
     assert len(list(db.scalars(select(KnowledgeIndexJob)))) == 1
-    assert jobs.claim(now=start + timedelta(seconds=15)) is None
-    claim = jobs.claim(now=start + timedelta(seconds=16))
+    assert jobs.dispatch_due(now=start + timedelta(seconds=15)) is None
+    claim = dispatch_and_claim(jobs, now=start + timedelta(seconds=16))
     assert claim and service.process_claim(claim, jobs)
     assert provider.calls == 1
     node = db.scalars(select(KnowledgeNode)).one()
@@ -372,7 +387,7 @@ def test_coalesces_latest_text_and_reuses_embedding_for_metadata(context):
     node_id = node.id
     issue.priority = 3
     edit("Final searchable text", 20)
-    assert service.process_claim(jobs.claim(now=start + timedelta(seconds=30)), jobs)
+    assert service.process_claim(dispatch_and_claim(jobs, now=start + timedelta(seconds=30)), jobs)
     assert provider.calls == 1
     node = db.scalars(select(KnowledgeNode)).one()
     assert node.id == node_id and node.node_metadata["priority"] == 3
@@ -396,15 +411,15 @@ def test_generation_fence_preserves_edit_during_embedding_and_delete(context):
             return super().embed(texts)
 
     enqueue(0)
-    claim = jobs.claim(now=start + timedelta(seconds=10))
+    claim = dispatch_and_claim(jobs, now=start + timedelta(seconds=10))
     assert not KnowledgeIngestionService(KnowledgeRepository(db), EditingProvider(12)).process_claim(claim, jobs)
     assert db.scalars(select(KnowledgeNode)).first() is None
     service = KnowledgeIngestionService(KnowledgeRepository(db), LocalHashEmbeddingProvider(12))
-    assert service.process_claim(jobs.claim(now=start + timedelta(seconds=22)), jobs)
+    assert service.process_claim(dispatch_and_claim(jobs, now=start + timedelta(seconds=22)), jobs)
     assert "New edit during model call" in db.scalars(select(KnowledgeNode)).one().content
     issue.archived_at = datetime.now(timezone.utc)
     enqueue(23, "delete")
-    assert service.process_claim(jobs.claim(now=start + timedelta(seconds=23)), jobs)
+    assert service.process_claim(dispatch_and_claim(jobs, now=start + timedelta(seconds=23)), jobs)
     assert db.scalars(select(KnowledgeNode)).first() is None
     assert db.scalars(select(KnowledgeSource)).one().status == "deleted"
 
@@ -419,21 +434,27 @@ def test_max_wait_lease_recovery_and_failure(context, monkeypatch):
         jobs.enqueue(source_type="issue", source_id=issue.id, workspace_id=workspace.id,
                      operation="upsert", now=start + timedelta(seconds=seconds))
         db.commit()
-    assert jobs.claim(now=start + timedelta(seconds=59)) is None
-    first = jobs.claim(now=start + timedelta(seconds=60))
-    assert first and jobs.claim(now=start + timedelta(seconds=79)) is None
-    reclaimed = jobs.claim(now=start + timedelta(seconds=80))
+    assert jobs.dispatch_due(now=start + timedelta(seconds=59)) is None
+    event = jobs.dispatch_due(now=start + timedelta(seconds=60))
+    assert event and jobs.dispatch_due(now=start + timedelta(seconds=61)) is None
+    first = jobs.claim_dispatched(event, now=start + timedelta(seconds=60))
+    assert first and jobs.dispatch_due(now=start + timedelta(seconds=79)) is None
+    replacement = jobs.dispatch_due(now=start + timedelta(seconds=80))
+    assert replacement and replacement.event_id != event.event_id
+    reclaimed = jobs.claim_dispatched(replacement, now=start + timedelta(seconds=80))
     assert reclaimed and reclaimed.lease_token != first.lease_token
     assert not jobs.lock_current(first)
-    jobs.fail(reclaimed, ValueError("test"), now=start + timedelta(seconds=80))
-    assert jobs.claim(now=start + timedelta(seconds=81)) is None
-    second = jobs.claim(now=start + timedelta(seconds=82))
-    jobs.fail(second, ValueError("test"), now=start + timedelta(seconds=82))
-    assert jobs.claim(now=start + timedelta(seconds=200)) is None
+    assert jobs.fail(reclaimed, ValueError("test"), now=start + timedelta(seconds=80)) == "retry"
+    assert jobs.dispatch_due(now=start + timedelta(seconds=81)) is None
+    second = jobs.claim_dispatched(replacement, now=start + timedelta(seconds=82))
+    assert jobs.fail(second, ValueError("test"), now=start + timedelta(seconds=82)) == "terminal"
+    assert jobs.dispatch_due(now=start + timedelta(seconds=200)) is None
+    with pytest.raises(IndexJobExhausted):
+        jobs.claim_dispatched(replacement, now=start + timedelta(seconds=201))
     assert db.scalars(select(KnowledgeIndexJob)).one().failed_at is not None
 
 
-def test_business_mutation_outbox_and_dirty_marker_share_transaction(context):
+def test_business_mutation_only_marks_dirty_and_scheduler_atomically_dispatches(context, monkeypatch):
     db, _, _, _, workspace, _, issue, _ = context
     publisher = OutboxEventPublisher(SqlAlchemyOutboxRepository(db))
     event = DomainEvent(workspace.id, "issue", issue.id)
@@ -444,6 +465,125 @@ def test_business_mutation_outbox_and_dirty_marker_share_transaction(context):
     publisher.publish(event)
     db.commit()
     job = db.scalars(select(KnowledgeIndexJob)).one()
+    assert db.scalars(select(OutboxEvent)).first() is None
+    assert job.dispatch_id is None
+    due = datetime.now(timezone.utc) + timedelta(minutes=2)
+    original_commit = db.commit
+    with monkeypatch.context() as patch:
+        def fail_commit():
+            raise RuntimeError("simulated commit failure")
+        patch.setattr(db, "commit", fail_commit)
+        with pytest.raises(RuntimeError, match="simulated commit failure"):
+            KnowledgeIndexJobRepository(db).dispatch_due(now=due)
+    assert db.commit == original_commit
+    db.rollback()
+    assert db.scalars(select(OutboxEvent)).first() is None
+    assert db.scalars(select(KnowledgeIndexJob)).one().dispatch_id is None
+    jobs = KnowledgeIndexJobRepository(db)
+    dispatched = jobs.dispatch_due(now=due)
     outbox = db.scalars(select(OutboxEvent)).one()
-    assert job.generation == outbox.id
-    assert outbox.payload["metadata"][SCHEDULED_MARKER] is True
+    assert outbox.event_type == INDEX_REQUEST_EVENT
+    assert outbox.id == dispatched.event_id
+    assert outbox.payload["metadata"]["generation"] == job.generation
+    assert db.scalars(select(KnowledgeIndexJob)).one().dispatch_id == dispatched.event_id
+    assert jobs.dispatch_due(now=due + timedelta(seconds=90)) is None
+
+
+def test_project_and_update_use_coalesced_consumer_path(context):
+    db, _, _, owner, workspace, team, _, project = context
+    workspaces = WorkspaceService(SqlAlchemyWorkspaceRepository(db))
+    service = ProjectService(
+        SqlAlchemyProjectRepository(db), workspaces,
+        OutboxEventPublisher(SqlAlchemyOutboxRepository(db)),
+    )
+    service.update_project(owner, workspace.id, team.id, project.id, {"description": "Intermediate draft"})
+    service.update_project(owner, workspace.id, team.id, project.id, {"description": "Final project context"})
+    update = service.add_update(owner, workspace.id, team.id, project.id,
+                                body="Latest milestone progress", health="on_track")["update"]
+    assert {(job.source_type, job.source_id) for job in db.scalars(select(KnowledgeIndexJob))} == {
+        ("project", project.id), ("project_update", update.id),
+    }
+    assert db.scalars(select(OutboxEvent)).first() is None
+    jobs = KnowledgeIndexJobRepository(db)
+    due = datetime.now(timezone.utc) + timedelta(minutes=2)
+    events = [jobs.dispatch_due(now=due), jobs.dispatch_due(now=due)]
+    assert all(event and event.event_type == INDEX_REQUEST_EVENT for event in events)
+    assert jobs.dispatch_due(now=due) is None
+    for event in events:
+        process_index_request(event, jobs, KnowledgeRepository(db), LocalHashEmbeddingProvider(12))
+    assert db.scalars(select(KnowledgeIndexJob)).first() is None
+    content = " ".join(node.content for node in db.scalars(select(KnowledgeNode)))
+    assert "Final project context" in content and "Intermediate draft" not in content
+    assert "Latest milestone progress" in content
+
+
+def test_dispatched_event_superseded_before_consumption(context):
+    db, _, _, _, workspace, _, issue, _ = context
+    jobs = KnowledgeIndexJobRepository(db)
+    start = datetime.now(timezone.utc)
+    jobs.enqueue(source_type="issue", source_id=issue.id, workspace_id=workspace.id,
+                 operation="upsert", now=start)
+    db.commit()
+    old = jobs.dispatch_due(now=start + timedelta(seconds=10))
+    issue.description = "Only the newest generation should be indexed"
+    jobs.enqueue(source_type="issue", source_id=issue.id, workspace_id=workspace.id,
+                 operation="upsert", now=start + timedelta(seconds=11))
+    db.commit()
+    assert jobs.claim_dispatched(old, now=start + timedelta(seconds=12)) is None
+    assert jobs.dispatch_due(now=start + timedelta(seconds=20)) is None
+    new = jobs.dispatch_due(now=start + timedelta(seconds=21))
+    assert new.event_id != old.event_id
+    process_index_request(new, jobs, KnowledgeRepository(db), LocalHashEmbeddingProvider(12))
+    assert "Only the newest generation" in db.scalars(select(KnowledgeNode)).one().content
+
+
+def test_consumer_owns_retries_terminal_state_and_dlq(context, monkeypatch):
+    db, _, _, _, workspace, _, issue, _ = context
+    jobs = KnowledgeIndexJobRepository(db)
+    start = datetime.now(timezone.utc)
+    monkeypatch.setattr(settings, "ingestion_max_attempts", 2)
+    jobs.enqueue(source_type="issue", source_id=issue.id, workspace_id=workspace.id,
+                 operation="upsert", now=start)
+    db.commit()
+    event = jobs.dispatch_due(now=start + timedelta(seconds=10))
+
+    class FailingProvider(LocalHashEmbeddingProvider):
+        calls = 0
+
+        def embed(self, texts):
+            self.calls += 1
+            raise ValueError("model unavailable")
+
+    class Delivery:
+        def __init__(self):
+            self.event = event
+            self.acks = 0
+            self.errors = []
+
+        def acknowledge(self):
+            self.acks += 1
+
+        def dead_letter(self, error):
+            self.errors.append(error)
+            self.acknowledge()
+
+    provider = FailingProvider(12)
+    monkeypatch.setattr(worker, "process_event", lambda event: process_index_request(
+        event, jobs, KnowledgeRepository(db), provider
+    ))
+    monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
+    delivery = Delivery()
+    worker.handle_delivery(delivery)
+    assert provider.calls == 2
+    assert len(delivery.errors) == delivery.acks == 1
+    row = db.scalars(select(KnowledgeIndexJob)).one()
+    assert row.attempts == 2 and row.failed_at is not None
+    assert row.error_code == "ValueError"
+    assert db.scalars(select(KnowledgeSource)).first() is None
+    assert jobs.dispatch_due(now=start + timedelta(minutes=5)) is None
+    # If the DLQ publish/offset commit was interrupted, replay goes back to
+    # DLQ without another model invocation.
+    replay = Delivery()
+    worker.handle_delivery(replay)
+    assert len(replay.errors) == replay.acks == 1
+    assert provider.calls == 2

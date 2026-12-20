@@ -403,7 +403,7 @@ The `(auth_issuer, auth_subject)` badges denote the partial composite unique ind
 | Business | `issue_attachments` | `IssueAttachment` | Foreign-key-safe link from one file asset to an issue |
 | Business | `project_attachments` | `ProjectAttachment` | Foreign-key-safe link from one file asset to a project |
 | Business | `outbox_events` | `OutboxEvent` | Append-only transaction bridge captured from PostgreSQL WAL by Debezium |
-| Business | `knowledge_index_jobs` | `KnowledgeIndexJob` | Per-source deferred indexing with generation, due time, lease and retry state |
+| Business | `knowledge_index_jobs` | `KnowledgeIndexJob` | Per-source deferred indexing with generation, due time, dispatch ID, compute lease and retry state |
 | Business | `knowledge_sources` | `KnowledgeSource` | Canonical attachment/database-source identity, version, content hash, ACL scope and lifecycle |
 | Business | `knowledge_nodes` | `KnowledgeNode` | Source-agnostic parent/child content nodes with modality, provenance and ACL scope |
 | Business | `embedding_profiles` | `EmbeddingProfile` | Compatible vector-space identity: provider, model/revision, dimensions and metric |
