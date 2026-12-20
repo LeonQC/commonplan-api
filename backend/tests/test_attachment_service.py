@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+from contextlib import ExitStack
+import os
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -31,6 +33,8 @@ from app.services.project_service import ProjectService
 from app.services.workspace_service import WorkspaceService
 from app.events import DomainEvent, OutboxEventPublisher
 from app.repositories.knowledge_index_job_repository import KnowledgeIndexJobRepository, SCHEDULED_MARKER
+from app.repositories.retrieval_repository import SqlAlchemyRetrievalRepository
+from app.retrieval.types import RetrievalScope
 
 
 class FakeStorage:
@@ -57,11 +61,28 @@ class FakeStorage:
         self.content.pop(storage_key, None)
 
 
-@pytest.fixture
-def context():
-    engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine)
-    with Session(engine) as db:
+@pytest.fixture(params=[
+    "sqlite",
+    pytest.param("postgres", marks=pytest.mark.skipif(
+        not os.getenv("TEST_DATABASE_URL"), reason="requires a migrated PostgreSQL test database"
+    )),
+])
+def context(request):
+    postgres = request.param == "postgres"
+    engine = create_engine(os.environ["TEST_DATABASE_URL"] if postgres else "sqlite://")
+    if not postgres:
+        Base.metadata.create_all(engine)
+    with ExitStack() as stack:
+        stack.callback(engine.dispose)
+        if postgres:
+            # Service/repository commits release savepoints, never the outer
+            # test transaction. Use real PostgreSQL constraints and pgvector.
+            connection = stack.enter_context(engine.connect())
+            transaction = connection.begin()
+            stack.callback(transaction.rollback)
+            db = stack.enter_context(Session(bind=connection, join_transaction_mode="create_savepoint"))
+        else:
+            db = stack.enter_context(Session(engine))
         now = datetime.now(timezone.utc)
         owner = User(
             email="owner@example.com", name="Owner", auth_issuer="issuer",
@@ -85,6 +106,57 @@ def context():
             OutboxEventPublisher(SqlAlchemyOutboxRepository(db)),
         )
         yield db, service, storage, owner, workspace, team, issue, project
+
+
+def test_new_issue_and_comment_are_indexed_and_retrievable(context, monkeypatch):
+    db, _, _, owner, workspace, team, _, project = context
+    workspaces = WorkspaceService(SqlAlchemyWorkspaceRepository(db))
+    issues = IssueService(SqlAlchemyIssueRepository(db), workspaces,
+                          OutboxEventPublisher(SqlAlchemyOutboxRepository(db)))
+    new_issue, _ = issues.create_issue(
+        owner, workspace.id, team.id, title="Debounce integration test",
+        description="Repeated edits should coalesce into a searchable latest snapshot.",
+        project_id=project.id, label_ids=[],
+    )
+    comment = issues.add_comment(owner, workspace.id, new_issue.key, "Debounce verified in a comment")
+    issue_id, comment_id = new_issue.id, comment["id"]
+    workspace_id, team_id = workspace.id, team.id
+    monkeypatch.setattr(settings, "ingestion_chunk_tokens", 8)
+    monkeypatch.setattr(settings, "ingestion_chunk_overlap_tokens", 2)
+    provider = LocalHashEmbeddingProvider(12)
+    jobs = KnowledgeIndexJobRepository(db)
+    service = KnowledgeIngestionService(KnowledgeRepository(db), provider)
+    due = datetime.now(timezone.utc) + timedelta(minutes=2)
+    indexed = set()
+    for _ in range(2):
+        claim = jobs.claim(now=due)
+        assert claim is not None
+        assert service.process_claim(claim, jobs)
+        indexed.add(claim.source_id)
+    assert indexed == {issue_id, comment_id}
+    assert jobs.claim(now=due) is None
+
+    sources = list(db.scalars(select(KnowledgeSource).where(
+        KnowledgeSource.source_id.in_(indexed)
+    )))
+    assert len(sources) == 2 and all(source.status == "ready" for source in sources)
+    for source in sources:
+        nodes = list(db.scalars(select(KnowledgeNode).where(
+            KnowledgeNode.knowledge_source_id == source.id
+        )))
+        assert len(nodes) >= 2
+        for node in nodes:
+            embedding = db.get(KnowledgeEmbedding, (node.id, source.active_embedding_profile_id))
+            assert embedding is not None and len(embedding.embedding) == 12
+            assert embedding.content_hash == node.content_hash
+
+    if db.get_bind().dialect.name == "postgresql":
+        retrieval = SqlAlchemyRetrievalRepository(db)
+        scope = RetrievalScope(workspace_id, (team_id,))
+        assert {hit.source_id for hit in retrieval.lexical_search("debounce", scope, 50)} == indexed
+        profile = db.get(EmbeddingProfile, sources[0].active_embedding_profile_id)
+        hits = retrieval.vector_search(provider.embed(["debounce"])[0], profile.profile_key, scope, 50)
+        assert {hit.source_id for hit in hits} == indexed
 
 
 def test_issue_attachment_upload_complete_download_delete_and_outbox(context):

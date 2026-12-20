@@ -275,6 +275,7 @@ class KnowledgeRepository:
         source.deleted_at = None
         self.db.flush()
         self._delete_nodes(source.id)
+        embedding_rows = []
         for chunk, embedding in zip(chunks, embeddings, strict=True):
             node_id = str(uuid.uuid4())
             chunk_hash = sha256(chunk.content.encode()).hexdigest()
@@ -293,11 +294,17 @@ class KnowledgeRepository:
                                "source_type": material.source_type,
                                "source_id": material.source_id},
             ))
-            self.db.add(KnowledgeEmbedding(
+            embedding_rows.append(KnowledgeEmbedding(
                 knowledge_node_id=node_id, embedding_profile_id=profile.id,
                 embedding_profile_key=profile.profile_key,
                 content_hash=chunk_hash, embedding=embedding,
             ))
+        # These models intentionally have no ORM relationships. SQLAlchemy
+        # cannot infer the required insert order simply from the foreign key.
+        # Flush all parent nodes before adding child vectors, keeping both
+        # phases in the same transaction as the job generation fence.
+        self.db.flush()
+        self.db.add_all(embedding_rows)
         source.status = "ready"
         source.indexed_at = datetime.now(timezone.utc)
         if commit:

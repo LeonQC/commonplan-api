@@ -110,3 +110,21 @@ broker event only. Attachment logs and DLQ behavior are unchanged.
 
 Test rapid updates, edit during model execution, worker lease recovery, failed-job retry,
 metadata-only change and deletion independently before deploying.
+
+### PostgreSQL regression tests
+
+Run the ingestion suite against a **disposable migrated PostgreSQL/pgvector test database**,
+not the app's database. Set `TEST_DATABASE_URL` to that database and run from `backend/`:
+
+```bash
+DATABASE_URL="$TEST_DATABASE_URL" alembic upgrade head
+python -m pytest -q tests/test_attachment_service.py tests/test_retrieval_postgres.py
+```
+
+The attachment and structured-source ingestion tests run with both SQLite and PostgreSQL
+when this variable is set. The PostgreSQL variants use an outer transaction with savepoints
+and roll back test data. They exercise actual node/embedding foreign keys, multi-chunk writes,
+atomic job completion and lexical/vector retrieval of a newly created issue and comment.
+Without `TEST_DATABASE_URL`, PostgreSQL variants are skipped; SQLite alone is insufficient
+to validate the FK insertion order. Repositories flush parent knowledge nodes before adding
+embedding rows, with no intermediate commit.
