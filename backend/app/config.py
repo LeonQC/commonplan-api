@@ -5,6 +5,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    business_api_url: str = "http://backend:8000"
+    retrieval_service_url: str = "http://ai-rag:8002"
+    retrieval_service_secret: str = ""
+    retrieval_enabled: bool = True
     database_url: str = "postgresql+psycopg://zhitong:zhitong@db:5432/zhitong"
     frontend_url: str = "http://localhost:5173"
     redis_url: str = "redis://redis:6379/0"
@@ -35,8 +39,8 @@ class Settings(BaseSettings):
     object_storage_public_endpoint: str = "https://s3.amazonaws.com"
     object_storage_region: str = "us-east-1"
     object_storage_bucket: str = "commonplan-attachments"
-    object_storage_access_key: str = "commonplan"
-    object_storage_secret_key: str = "commonplan-local-secret"
+    object_storage_access_key: str = ""
+    object_storage_secret_key: str = ""
     attachment_upload_max_bytes: int = 25 * 1024 * 1024
     attachment_url_ttl_seconds: int = 15 * 60
     ingestion_worker_id: str = "ingestion-worker-1"

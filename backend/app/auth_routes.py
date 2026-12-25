@@ -5,7 +5,7 @@ from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.config import settings
-from app.schemas import AuthTokenResponse, LoginRequest, RegisterRequest
+from app.schemas import BrowserSessionResponse, LoginRequest, RegisterRequest
 from app.services.auth_service_client import (
     AuthServiceClientDep,
     AuthServiceError,
@@ -18,7 +18,7 @@ from app.services.browser_auth_session_service import (
 
 def verify_browser_origin(request: Request) -> None:
     origin = request.headers.get("origin")
-    if origin and origin.rstrip("/") != settings.frontend_url.rstrip("/"):
+    if request.method != "GET" and origin != settings.frontend_url.rstrip("/"):
         raise HTTPException(403, detail="Untrusted browser origin")
 
 
@@ -30,6 +30,8 @@ router = APIRouter(
 
 
 def set_session_cookie(response: Response, session_id: str) -> None:
+    # Retire the old refresh-only cookie before issuing the root-scoped session.
+    response.delete_cookie(settings.bff_session_cookie_name, path="/auth", httponly=True, secure=settings.cookie_secure)
     response.set_cookie(
         settings.bff_session_cookie_name,
         session_id,
@@ -37,22 +39,23 @@ def set_session_cookie(response: Response, session_id: str) -> None:
         httponly=True,
         secure=settings.cookie_secure,
         samesite=settings.cookie_same_site,
-        path="/auth",
+        path="/",
     )
 
 
 def clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(settings.bff_session_cookie_name, path="/auth", httponly=True, secure=settings.cookie_secure)
     response.delete_cookie(
         settings.bff_session_cookie_name,
         httponly=True,
         secure=settings.cookie_secure,
         samesite=settings.cookie_same_site,
-        path="/auth",
+        path="/",
     )
 
 
-def public_token_response(token) -> AuthTokenResponse:
-    return AuthTokenResponse.model_validate(token.model_dump(exclude={"refresh_token"}))
+def public_token_response(token) -> BrowserSessionResponse:
+    return BrowserSessionResponse(user=token.user, expires_in=token.expires_in)
 
 
 def raise_auth_error(exc: AuthServiceError) -> NoReturn:
@@ -97,7 +100,7 @@ async def google_complete(
     except AuthServiceError:
         return RedirectResponse(frontend_url_with_error("oauth_failed"), status_code=302)
     session_id = sessions.create(
-        auth_subject=token.user.id, refresh_token=token.refresh_token
+        auth_subject=token.user.id, refresh_token=token.refresh_token, access_token=token.access_token
     )
     response = RedirectResponse(settings.frontend_url, status_code=302)
     set_session_cookie(response, session_id)
@@ -105,49 +108,49 @@ async def google_complete(
     return response
 
 
-@router.post("/register", response_model=AuthTokenResponse, status_code=201)
+@router.post("/register", response_model=BrowserSessionResponse, status_code=201)
 async def register(
     payload: RegisterRequest,
     response: Response,
     auth_client: AuthServiceClientDep,
     sessions: BrowserAuthSessionServiceDep,
-) -> AuthTokenResponse | Response:
+) -> BrowserSessionResponse | Response:
     try:
         token = await auth_client.register(payload)
     except AuthServiceError as exc:
         raise_auth_error(exc)
     session_id = sessions.create(
-        auth_subject=token.user.id, refresh_token=token.refresh_token
+        auth_subject=token.user.id, refresh_token=token.refresh_token, access_token=token.access_token
     )
     set_session_cookie(response, session_id)
     return public_token_response(token)
 
 
-@router.post("/login", response_model=AuthTokenResponse)
+@router.post("/login", response_model=BrowserSessionResponse)
 async def login(
     payload: LoginRequest,
     response: Response,
     auth_client: AuthServiceClientDep,
     sessions: BrowserAuthSessionServiceDep,
-) -> AuthTokenResponse:
+) -> BrowserSessionResponse:
     try:
         token = await auth_client.login(payload)
     except AuthServiceError as exc:
         raise_auth_error(exc)
     session_id = sessions.create(
-        auth_subject=token.user.id, refresh_token=token.refresh_token
+        auth_subject=token.user.id, refresh_token=token.refresh_token, access_token=token.access_token
     )
     set_session_cookie(response, session_id)
     return public_token_response(token)
 
 
-@router.post("/refresh", response_model=AuthTokenResponse)
+@router.post("/refresh", response_model=BrowserSessionResponse)
 async def refresh(
     response: Response,
     auth_client: AuthServiceClientDep,
     sessions: BrowserAuthSessionServiceDep,
     session_id: str | None = Cookie(default=None, alias=settings.bff_session_cookie_name),
-) -> AuthTokenResponse:
+) -> BrowserSessionResponse:
     try:
         record, refresh_token = sessions.load_for_refresh(session_id)
     except InvalidBrowserSession:
@@ -160,7 +163,7 @@ async def refresh(
             return cleared_error_response(exc.status_code, exc.detail)
         raise_auth_error(exc)
     new_session_id = sessions.rotate(
-        record, refresh_token=token.refresh_token, auth_subject=token.user.id
+        record, refresh_token=token.refresh_token, auth_subject=token.user.id, access_token=token.access_token
     )
     set_session_cookie(response, new_session_id)
     return public_token_response(token)
