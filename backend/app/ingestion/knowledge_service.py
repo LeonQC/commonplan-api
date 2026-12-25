@@ -2,8 +2,8 @@ from hashlib import sha256
 
 from app.config import settings
 from app.ingestion.chunking import chunk_document
-from app.ingestion.embeddings import EmbeddingProvider, create_embedding_provider
-from app.ingestion.knowledge_types import KnowledgeEvent
+from app.embeddings import EmbeddingProvider, create_embedding_provider
+from app.knowledge_types import KnowledgeEvent
 from app.ingestion.renderers import RENDERER_VERSION, render_material
 from app.repositories.knowledge_repository import KnowledgeRepository
 from app.repositories.knowledge_index_job_repository import IndexClaim, KnowledgeIndexJobRepository

@@ -6,7 +6,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.ingestion.chunking import count_tokens
-from app.ingestion.embedding_profiles import embedding_profile_key
+from app.embedding_profiles import embedding_profile_key
 from app.ingestion.types import AttachmentScope, ChunkDraft, ParsedDocument
 from app.models import (
     DocumentIngestion,

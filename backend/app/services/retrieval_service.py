@@ -7,8 +7,8 @@ import httpx
 from fastapi import Depends
 
 from app.config import settings
-from app.ingestion.embedding_profiles import embedding_profile_key
-from app.ingestion.embeddings import EmbeddingProvider, create_embedding_provider
+from app.embedding_profiles import embedding_profile_key
+from app.embeddings import EmbeddingProvider, create_embedding_provider
 from app.models import User
 from app.repositories.retrieval_repository import RetrievalRepository, RetrievalRepositoryDep
 from app.retrieval.answering import (

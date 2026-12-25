@@ -4,7 +4,7 @@ import httpx
 from fastapi import Depends
 
 from app.config import settings
-from app.schemas import InternalAuthTokenResponse, LoginRequest, RegisterRequest
+from app.browser_schemas import InternalAuthTokenResponse, LoginRequest, RegisterRequest
 
 
 class AuthServiceError(Exception):

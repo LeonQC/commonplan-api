@@ -10,7 +10,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.ingestion.knowledge_types import INDEX_REQUEST_EVENT, KnowledgeEvent
+from app.knowledge_types import INDEX_REQUEST_EVENT, KnowledgeEvent
 from app.models import KnowledgeIndexJob, OutboxEvent
 
 DATABASE_SOURCE_TYPES = frozenset({"issue", "issue_comment", "project", "project_update"})

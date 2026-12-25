@@ -17,7 +17,7 @@ from app.retrieval.answering import (
 from app.retrieval.agentic import AnswerGrade, EvidenceGrade, ModelUsage, QueryPlan
 from app.retrieval.types import ContextPassage, RetrievalScope, SearchHit
 from app.retrieval.workflow import QueryEmbeddingCache
-from app.schemas import (
+from app.retrieval_schemas import (
     GroundedAnswerResponse,
     HybridRetrievalSearchResponse,
     RetrievalSearchResponse,
@@ -439,7 +439,7 @@ def test_answer_stream_sends_progress_and_validates_terminal_result(monkeypatch,
     from contextlib import contextmanager
     from fastapi import FastAPI
     from app import retrieval_routes
-    from app.schemas import GroundedAnswerRequest
+    from app.retrieval_schemas import GroundedAnswerRequest
 
     class ClarifyingModel(FakeAgenticModel):
         def plan_query(self, *args):

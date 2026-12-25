@@ -9,11 +9,11 @@ from sqlalchemy.orm import Session
 from app.database import Base
 from app.config import settings
 from app.infrastructure.object_storage import LocalObjectStorage, StoredObject
-from app.ingestion.embeddings import LocalHashEmbeddingProvider
+from app.embeddings import LocalHashEmbeddingProvider
 from app.ingestion.knowledge_service import KnowledgeIngestionService
 from app.ingestion.parsers import ParserRegistry
 from app.ingestion.service import IngestionService
-from app.ingestion.knowledge_types import INDEX_REQUEST_EVENT, KnowledgeEvent
+from app.knowledge_types import INDEX_REQUEST_EVENT, KnowledgeEvent
 from app.ingestion.worker import process_index_request
 from app.ingestion import worker
 from app.infrastructure.event_bus import decode_knowledge_event

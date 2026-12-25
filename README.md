@@ -21,6 +21,16 @@ cp .env.example .env
 docker compose up --build
 ```
 
+The backend images use separate `bff`, `api`, `rag` and `ingestion` build targets.
+Compose does not mount the full backend source over these images. After editing only
+the BFF, use `docker compose up -d --build --no-deps bff` against an already running stack.
+For Business API use `backend`; for AI/RAG use `ai-rag`. Rebuild all affected services for
+shared changes. The API image also supplies the one-off migration task.
+
+Run `python3 scripts/verify-image-isolation.py --check-change` to boot the three HTTP
+images without source mounts or external networking and verify that a BFF-only edit
+in a temporary copy does not change the API or RAG image IDs.
+
 Then open:
 
 - BFF health: <http://localhost:8000/health>

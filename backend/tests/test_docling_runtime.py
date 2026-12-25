@@ -10,7 +10,7 @@ docling = pytest.importorskip("docling")
 from docx import Document
 
 from app.ingestion.chunking import chunk_document
-from app.ingestion.embeddings import ModelGatewayEmbeddingProvider, TEIEmbeddingProvider
+from app.embeddings import ModelGatewayEmbeddingProvider, TEIEmbeddingProvider
 from app.ingestion.parsers import ParserRegistry
 
 

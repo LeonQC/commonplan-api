@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from app.ingestion import chunking
-from app.ingestion.embeddings import (
+from app.embeddings import (
     ModelGatewayEmbeddingProvider,
     TEIEmbeddingProvider,
     create_embedding_provider,

@@ -8,8 +8,8 @@ from typing import Annotated, Protocol, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from app.ingestion.embedding_profiles import embedding_profile_key
-from app.ingestion.embeddings import EmbeddingProvider
+from app.embedding_profiles import embedding_profile_key
+from app.embeddings import EmbeddingProvider
 from app.repositories.retrieval_repository import RetrievalRepository
 from app.retrieval.fusion import (
     FusionCandidate,
