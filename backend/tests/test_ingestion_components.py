@@ -1,8 +1,10 @@
 import math
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from app.ingestion import chunking
 from app.ingestion.embeddings import (
     ModelGatewayEmbeddingProvider,
     TEIEmbeddingProvider,
@@ -10,6 +12,36 @@ from app.ingestion.embeddings import (
 )
 from app.ingestion.parsers import ParserRegistry
 from app.ingestion.types import ParsedDocument, ParsedPage
+
+
+def test_docling_keeps_unheaded_chunk_and_preserves_later_heading(monkeypatch):
+    # Docling exposes headings=None on unheaded blocks, not a missing attribute.
+    def chunk(text, headings, page):
+        meta = SimpleNamespace(
+            headings=headings,
+            doc_items=[SimpleNamespace(prov=[SimpleNamespace(page_no=page)])],
+            export_json_dict=lambda: {"headings": headings},
+        )
+        return SimpleNamespace(text=text, meta=meta)
+
+    blocks = [chunk("Order total", None, 1), chunk("Shipment", ["Orders", "Delivery"], 2)]
+    chunker = SimpleNamespace(
+        chunk=lambda dl_doc: iter(blocks),
+        contextualize=lambda chunk: chunk.text,
+    )
+    tokenizer = SimpleNamespace(count_tokens=lambda content: len(content.split()))
+    monkeypatch.setattr(chunking, "_docling_chunker", lambda *_: (chunker, tokenizer))
+    document = ParsedDocument(
+        "docling", "test", [ParsedPage(1, "Order total", "Order total"),
+                            ParsedPage(2, "Shipment", "Shipment")], native_document=object(),
+    )
+    result = chunking.chunk_document(document, chunk_tokens=128, overlap_tokens=16)
+    assert [(row.content, row.heading_path, row.page_number) for row in result] == [
+        ("Order total", None, 1), ("Shipment", "Orders > Delivery", 2),
+    ]
+    assert [row.chunk_index for row in result] == [0, 1]
+    assert result[0].metadata["page_numbers"] == [1]
+    assert result[0].token_count == 2
 
 
 class FakeDoclingParser:
