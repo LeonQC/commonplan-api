@@ -81,7 +81,8 @@ class KnowledgeRepository:
             .join(Team, Team.id == Issue.team_id)
             .outerjoin(Project, Project.id == Issue.project_id)
             .join(User, User.id == IssueComment.author_user_id)
-            .where(IssueComment.id == source_id, IssueComment.deleted_at.is_(None))
+            .where(IssueComment.id == source_id, IssueComment.deleted_at.is_(None),
+                   Issue.archived_at.is_(None))
         ).first()
         if row is None:
             return None
@@ -164,7 +165,7 @@ class KnowledgeRepository:
             project_id=project.id,
         )
 
-    def is_current(
+    def can_reuse_embeddings(
         self, material: SourceMaterial, *, content_hash: str, renderer_version: str,
         chunker_version: str, embedding_provider: str, embedding_model: str,
         embedding_dimensions: int,
@@ -175,17 +176,42 @@ class KnowledgeRepository:
         )
         return bool(
             source and profile and source.status == "ready" and source.deleted_at is None
-            and source.source_version == material.source_version
             and source.content_hash == content_hash
             and source.renderer_version == renderer_version
             and source.chunker_version == chunker_version
             and source.active_embedding_profile_id == profile.id
         )
 
+    def is_current(self, material: SourceMaterial, **identity) -> bool:
+        source = self._source(material.source_type, material.source_id)
+        return bool(source and source.source_version == material.source_version
+                    and self.can_reuse_embeddings(material, **identity))
+
+    def release_read_snapshot(self):
+        self.db.rollback()
+
+    def commit(self):
+        self.db.commit()
+
+    def refresh_metadata(self, material: SourceMaterial, *, commit=True):
+        source = self._source(material.source_type, material.source_id)
+        if source is None:
+            raise ValueError("No indexed source to refresh")
+        source.source_version = material.source_version
+        source.workspace_id, source.team_id = material.workspace_id, material.team_id
+        source.project_id, source.issue_id = material.project_id, material.issue_id
+        for node in self.db.scalars(select(KnowledgeNode).where(KnowledgeNode.knowledge_source_id == source.id)):
+            node.workspace_id, node.team_id = material.workspace_id, material.team_id
+            node.project_id, node.issue_id = material.project_id, material.issue_id
+            node.node_metadata = {**node.node_metadata, **material.metadata}
+        source.indexed_at = datetime.now(timezone.utc)
+        if commit:
+            self.db.commit()
+
     def begin(
         self, material: SourceMaterial, *, content_hash: str, renderer_version: str,
         chunker_version: str, embedding_provider: str, embedding_model: str,
-        embedding_dimensions: int,
+        embedding_dimensions: int, commit: bool = True,
     ) -> None:
         profile = self._profile(
             embedding_provider, embedding_model, embedding_dimensions, create=True
@@ -214,12 +240,16 @@ class KnowledgeRepository:
         source.error_code = None
         source.error_message = None
         source.deleted_at = None
-        self.db.commit()
+        if commit:
+            self.db.commit()
+        else:
+            self.db.flush()
 
     def replace(
         self, material: SourceMaterial, *, content_hash: str, renderer_version: str,
         chunker_version: str, embedding_provider: str, embedding_model: str,
         embedding_dimensions: int, chunks: list[ChunkDraft], embeddings: list[list[float]],
+        commit: bool = True,
     ) -> None:
         if len(chunks) != len(embeddings):
             raise ValueError("Embedding count does not match chunk count")
@@ -245,6 +275,7 @@ class KnowledgeRepository:
         source.deleted_at = None
         self.db.flush()
         self._delete_nodes(source.id)
+        embedding_rows = []
         for chunk, embedding in zip(chunks, embeddings, strict=True):
             node_id = str(uuid.uuid4())
             chunk_hash = sha256(chunk.content.encode()).hexdigest()
@@ -263,23 +294,31 @@ class KnowledgeRepository:
                                "source_type": material.source_type,
                                "source_id": material.source_id},
             ))
-            self.db.add(KnowledgeEmbedding(
+            embedding_rows.append(KnowledgeEmbedding(
                 knowledge_node_id=node_id, embedding_profile_id=profile.id,
                 embedding_profile_key=profile.profile_key,
                 content_hash=chunk_hash, embedding=embedding,
             ))
+        # These models intentionally have no ORM relationships. SQLAlchemy
+        # cannot infer the required insert order simply from the foreign key.
+        # Flush all parent nodes before adding child vectors, keeping both
+        # phases in the same transaction as the job generation fence.
+        self.db.flush()
+        self.db.add_all(embedding_rows)
         source.status = "ready"
         source.indexed_at = datetime.now(timezone.utc)
-        self.db.commit()
+        if commit:
+            self.db.commit()
 
-    def delete_source(self, source_type: str, source_id: str) -> None:
+    def delete_source(self, source_type: str, source_id: str, *, commit=True) -> None:
         source = self._source(source_type, source_id)
         if source is None:
             return
         self._delete_nodes(source.id)
         source.status = "deleted"
         source.deleted_at = datetime.now(timezone.utc)
-        self.db.commit()
+        if commit:
+            self.db.commit()
 
     def fail(self, source_type: str, source_id: str, error: Exception) -> None:
         self.db.rollback()

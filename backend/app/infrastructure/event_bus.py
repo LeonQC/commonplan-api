@@ -73,16 +73,7 @@ class KafkaEventBus:
             return None
         if message.error():
             raise RuntimeError(str(message.error()))
-        payload = _decode_payload(message.value())
-        event = KnowledgeEvent(
-            event_id=str(payload.get("event_id") or ""),
-            workspace_id=str(payload["workspace_id"]),
-            source_type=str(payload["source_type"]),
-            source_id=str(payload["source_id"]),
-            source_version=int(payload.get("source_version", 1)),
-            operation=str(payload.get("operation", "upsert")),
-            metadata=dict(payload.get("metadata") or {}),
-        )
+        event = decode_knowledge_event(message.value())
         return KafkaDelivery(self.consumer, self.producer, message, event)
 
     def close(self) -> None:
@@ -96,3 +87,17 @@ def _decode_payload(value: bytes | str | dict) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("Knowledge event payload must be a JSON object")
     return payload
+
+
+def decode_knowledge_event(value: bytes | str | dict) -> KnowledgeEvent:
+    payload = _decode_payload(value)
+    return KnowledgeEvent(
+        event_id=str(payload.get("event_id") or ""),
+        workspace_id=str(payload["workspace_id"]),
+        source_type=str(payload["source_type"]),
+        source_id=str(payload["source_id"]),
+        source_version=int(payload.get("source_version", 1)),
+        operation=str(payload.get("operation", "upsert")),
+        metadata=dict(payload.get("metadata") or {}),
+        event_type=payload.get("event_type"),
+    )

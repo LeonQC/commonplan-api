@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     attachment_url_ttl_seconds: int = 15 * 60
     ingestion_worker_id: str = "ingestion-worker-1"
     ingestion_max_attempts: int = 5
+    knowledge_index_quiet_seconds: int = 10
+    knowledge_index_max_wait_seconds: int = 60
+    knowledge_index_poll_seconds: int = 5
+    knowledge_index_lease_seconds: int = 1800
     event_bus_bootstrap_servers: str = "redpanda:9092"
     event_bus_topic: str = "commonplan.knowledge.v1"
     event_bus_dlq_topic: str = "commonplan.knowledge.dlq.v1"
@@ -67,6 +71,17 @@ class Settings(BaseSettings):
     model_gateway_base_url: str = "http://model-gateway:4000/v1"
     model_gateway_api_key: str = ""
     model_gateway_embedding_alias: str = "commonplan-embedding-v1"
+    model_gateway_generation_alias: str = "commonplan-generation-v1"
+    rag_answer_provider: Literal["extractive", "model_gateway"] = "extractive"
+    rag_answer_strategy: Literal["single_pass", "agentic"] = "single_pass"
+    # Runpod scale-to-zero workers can spend several minutes loading model
+    # weights before the first request reaches vLLM. Keep this longer than the
+    # gateway provider timeout so the API can return the actual provider result.
+    rag_generation_timeout_seconds: float = 390
+    rag_max_citations: int = 6
+    rag_max_claims: int = 5
+    rag_max_query_rewrites: int = 1
+    rag_max_answer_retries: int = 1
     openai_api_key: str = ""
 
     @model_validator(mode="after")
@@ -75,6 +90,16 @@ class Settings(BaseSettings):
             raise ValueError("SameSite=None cookies require COOKIE_SECURE=true")
         if self.ingestion_embedding_dimensions < 1:
             raise ValueError("INGESTION_EMBEDDING_DIMENSIONS must be positive")
+        if self.rag_max_citations < 1 or self.rag_max_claims < 1:
+            raise ValueError("RAG citation and claim limits must be positive")
+        if self.rag_max_query_rewrites < 0 or self.rag_max_answer_retries < 0:
+            raise ValueError("RAG retry limits cannot be negative")
+        if self.rag_answer_strategy == "agentic" and self.rag_answer_provider != "model_gateway":
+            raise ValueError("Agentic answers require RAG_ANSWER_PROVIDER=model_gateway")
+        if not (0 <= self.knowledge_index_quiet_seconds <= self.knowledge_index_max_wait_seconds):
+            raise ValueError("Invalid knowledge index debounce window")
+        if min(self.knowledge_index_poll_seconds, self.knowledge_index_lease_seconds, self.ingestion_max_attempts) < 1:
+            raise ValueError("Knowledge index intervals and attempts must be positive")
         return self
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)

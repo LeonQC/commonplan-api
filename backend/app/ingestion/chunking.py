@@ -80,7 +80,7 @@ def _chunk_docling(document: ParsedDocument, max_tokens: int) -> list[ChunkDraft
             for provenance in getattr(item, "prov", [])
             if getattr(provenance, "page_no", None) in valid_pages
         }
-        headings = [str(value).strip() for value in getattr(chunk.meta, "headings", []) if value]
+        headings = [str(value).strip() for value in (getattr(chunk.meta, "headings", None) or []) if value]
         drafts.append(ChunkDraft(
             chunk_index=len(drafts),
             page_number=min(page_numbers) if page_numbers else fallback_page,
