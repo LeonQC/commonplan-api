@@ -9,7 +9,7 @@ from starlette.responses import StreamingResponse
 
 from app.auth import CurrentUser
 from app.infrastructure.retrieval_session import open_retrieval_session
-from app.schemas import (
+from app.retrieval_schemas import (
     GroundedAnswerRequest,
     GroundedAnswerResponse,
     HybridRetrievalSearchRequest,

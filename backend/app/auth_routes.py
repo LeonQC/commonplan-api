@@ -5,7 +5,7 @@ from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.config import settings
-from app.schemas import BrowserSessionResponse, LoginRequest, RegisterRequest
+from app.browser_schemas import BrowserSessionResponse, LoginRequest, RegisterRequest
 from app.services.auth_service_client import (
     AuthServiceClientDep,
     AuthServiceError,

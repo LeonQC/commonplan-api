@@ -7,7 +7,7 @@ from typing import Annotated
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends
 from app.config import settings
-from app.models import BrowserAuthSession
+from app.browser_session import BrowserAuthSession
 from app.repositories.browser_auth_session_repository import (
     BrowserAuthSessionRepository,
     BrowserAuthSessionRepositoryDep,

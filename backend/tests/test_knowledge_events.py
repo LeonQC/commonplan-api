@@ -3,7 +3,7 @@ import pytest
 
 from app.events import DomainEvent, OutboxEventPublisher
 from app.infrastructure.event_bus import _decode_payload, decode_knowledge_event
-from app.ingestion.knowledge_types import INDEX_REQUEST_EVENT, SourceMaterial
+from app.knowledge_types import INDEX_REQUEST_EVENT, SourceMaterial
 from app.ingestion.renderers import RENDERER_VERSION, render_material
 
 

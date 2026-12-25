@@ -2,10 +2,10 @@ from hashlib import sha256
 
 from app.config import settings
 from app.ingestion.chunking import CHUNKER_VERSION, chunk_document
-from app.ingestion.embeddings import EmbeddingProvider
+from app.embeddings import EmbeddingProvider
 from app.ingestion.parsers import ParserRegistry, UnsupportedDocumentType
 from app.infrastructure.object_storage import ObjectStorage
-from app.ingestion.knowledge_types import KnowledgeEvent
+from app.knowledge_types import KnowledgeEvent
 from app.repositories.ingestion_repository import IngestionRepository
 
 

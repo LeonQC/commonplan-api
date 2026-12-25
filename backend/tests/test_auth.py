@@ -17,8 +17,8 @@ from app.database import Base, get_db
 from app.infrastructure.redis import get_redis_client
 from app.main import app
 from app.bff import app as bff
-from app.models import BrowserAuthSession
-from app.schemas import IdentityUserRead, InternalAuthTokenResponse
+from app.browser_session import BrowserAuthSession
+from app.browser_schemas import IdentityUserRead, InternalAuthTokenResponse
 from app.services.auth_service_client import get_auth_service_client
 from app.services.access_token_verifier import (
     AccessTokenVerifier,

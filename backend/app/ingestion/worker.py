@@ -6,9 +6,9 @@ import time
 
 from app.config import settings
 from app.database import SessionLocal
-from app.ingestion.embeddings import create_embedding_provider
+from app.embeddings import create_embedding_provider
 from app.ingestion.knowledge_service import KnowledgeIngestionService
-from app.ingestion.knowledge_types import INDEX_REQUEST_EVENT
+from app.knowledge_types import INDEX_REQUEST_EVENT
 from app.ingestion.parsers import ParserRegistry
 from app.ingestion.service import IngestionError, IngestionService
 from app.infrastructure.event_bus import KafkaEventBus

@@ -2,7 +2,7 @@ import json
 from typing import Protocol
 
 from app.config import settings
-from app.ingestion.knowledge_types import KnowledgeEvent
+from app.knowledge_types import KnowledgeEvent
 
 
 class EventDelivery(Protocol):

@@ -5,8 +5,8 @@ import uuid
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.ingestion.knowledge_types import SourceMaterial
-from app.ingestion.embedding_profiles import embedding_profile_key
+from app.knowledge_types import SourceMaterial
+from app.embedding_profiles import embedding_profile_key
 from app.ingestion.types import ChunkDraft
 from app.models import (
     EmbeddingProfile, Issue, IssueComment, IssueLabel, KnowledgeEmbedding,

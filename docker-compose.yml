@@ -115,7 +115,7 @@ services:
   bff:
     build:
       context: ./backend
-      target: api
+      target: bff
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://zhitong:zhitong@db:5432/zhitong}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
@@ -134,8 +134,6 @@ services:
     command: ["uvicorn", "app.bff:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
     ports:
       - "127.0.0.1:8000:8000"
-    volumes:
-      - ./backend/app:/app/app
     depends_on:
       backend:
         condition: service_healthy
@@ -181,7 +179,6 @@ services:
       KNOWLEDGE_INDEX_MAX_WAIT_SECONDS: ${KNOWLEDGE_INDEX_MAX_WAIT_SECONDS:-60}
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
     volumes:
-      - ./backend/app:/app/app
       - attachment_data:/var/lib/commonplan/attachments
     depends_on:
       backend-migrate:
@@ -197,7 +194,7 @@ services:
   ai-rag:
     build:
       context: ./backend
-      target: api
+      target: rag
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://zhitong:zhitong@db:5432/zhitong}
       AUTH_ISSUER: ${AUTH_ISSUER:-http://localhost:8001}
@@ -221,8 +218,6 @@ services:
       RAG_MAX_QUERY_REWRITES: ${RAG_MAX_QUERY_REWRITES:-1}
       RAG_MAX_ANSWER_RETRIES: ${RAG_MAX_ANSWER_RETRIES:-1}
     command: ["uvicorn", "app.ai_rag:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log"]
-    volumes:
-      - ./backend/app:/app/app
     depends_on:
       backend-migrate:
         condition: service_completed_successfully
@@ -282,7 +277,6 @@ services:
     command: ["python", "-m", "app.ingestion.worker"]
     restart: unless-stopped
     volumes:
-      - ./backend/app:/app/app
       - attachment_data:/var/lib/commonplan/attachments
       - docling_cache:/root/.cache
     depends_on:
