@@ -76,12 +76,14 @@ flowchart LR
     guard -->|Fetch and cache public keys| jwks
     guard --> policies
     policies --> domain
-    domain --> appdb
+    domain -->|Business state + dirty index job or file event| appdb
     domain --> redis
     domain --> objectstore
     appdb -->|Committed append-only outbox + WAL| debezium[Debezium CDC]
     debezium --> redpanda[Redpanda / Kafka protocol]
-    redpanda -->|Knowledge consumer group| worker
+    redpanda -->|Attachment / index-request events| worker
+    appdb -->|Due-job query| scheduler[Scheduler thread]
+    scheduler -->|Dispatch ID + outbox event atomically| appdb
     worker -->|Read source bytes| objectstore
     worker --> docling
     docling -->|Authenticated stable alias| gateway
@@ -121,26 +123,30 @@ does not retain password hashes, provider subjects, or refresh-token ledger rows
 
 ```mermaid
 flowchart LR
-    mutation[File or database entity mutation] -->|one transaction| durable[(business row + append-only outbox)]
-    durable -->|PostgreSQL WAL| debezium[Debezium CDC]
+    file[File mutation] -->|one transaction| outbox[(File source event outbox)]
+    mutation[Database entity mutation] -->|one transaction| durable[(Business row + index job)]
+    durable -->|Due job| scheduler[Scheduler thread]
+    scheduler -->|Index-request event + dispatch ID| outbox
+    outbox -->|PostgreSQL WAL| debezium[Debezium CDC]
     debezium --> broker[Redpanda knowledge topic]
-    broker -->|consumer group| worker[Knowledge worker]
+    broker -->|Attachment / index-request events| worker[Knowledge consumer]
     worker -->|attachment: verify SHA-256 and read| objects[(Private object storage)]
     worker --> parse[Docling or database Markdown renderer]
-    parse --> chunk[Qwen-tokenized HybridChunker]
+    parse --> chunk[HybridChunker or word-window chunker]
     chunk -->|authenticated commonplan-embedding-v1| gateway[Private LiteLLM Gateway]
     gateway -->|pinned physical model and revision| tei[Private Qwen / TEI]
     tei --> persist[(document_pages + knowledge_nodes + knowledge_embeddings)]
-    worker -->|ready / failed / deleted| status[(document_ingestions + knowledge_sources)]
+    worker -->|ready / failed / deleted| status[(document_ingestions + knowledge_sources + index jobs)]
 ```
 
 This path is asynchronous and retryable: upload availability does not depend on Docling or the model
 runtime. The worker is a separate process but still obeys the repository-only database boundary.
 Knowledge nodes denormalize workspace/team and at least one issue/project scope. An Issue-derived node
-may also carry its parent Project, so a future retrieval query can
-apply authorization in the same database statement. The current implementation stops here—there is
-no HNSW/lexical index, similarity-search API, query embedder, reranker, citation assembler, or generation model yet. The
-gateway currently provides the embedding alias and authenticated routing only.
+may also carry its parent Project, so the online retrieval query can apply authorization
+in the same database statement. R5 reads the completed knowledge index through lexical and vector
+retrieval, merges the evidence and generates cited answers. See the
+[coalesced indexing workflow](implementation/knowledge-index-coalescing.md) for dispatch and
+consumer retry details.
 
 ## Future model and tool gateway flow
 

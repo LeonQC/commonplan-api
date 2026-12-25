@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     attachment_url_ttl_seconds: int = 15 * 60
     ingestion_worker_id: str = "ingestion-worker-1"
     ingestion_max_attempts: int = 5
+    knowledge_index_quiet_seconds: int = 10
+    knowledge_index_max_wait_seconds: int = 60
+    knowledge_index_poll_seconds: int = 5
+    knowledge_index_lease_seconds: int = 1800
     event_bus_bootstrap_servers: str = "redpanda:9092"
     event_bus_topic: str = "commonplan.knowledge.v1"
     event_bus_dlq_topic: str = "commonplan.knowledge.dlq.v1"
@@ -92,6 +96,10 @@ class Settings(BaseSettings):
             raise ValueError("RAG retry limits cannot be negative")
         if self.rag_answer_strategy == "agentic" and self.rag_answer_provider != "model_gateway":
             raise ValueError("Agentic answers require RAG_ANSWER_PROVIDER=model_gateway")
+        if not (0 <= self.knowledge_index_quiet_seconds <= self.knowledge_index_max_wait_seconds):
+            raise ValueError("Invalid knowledge index debounce window")
+        if min(self.knowledge_index_poll_seconds, self.knowledge_index_lease_seconds, self.ingestion_max_attempts) < 1:
+            raise ValueError("Knowledge index intervals and attempts must be positive")
         return self
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
