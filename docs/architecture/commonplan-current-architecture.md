@@ -23,14 +23,15 @@ claiming any tool integration is complete.
 
 | Unit | Runtime responsibility |
 | --- | --- |
-| React Web App | Browser UI from the separate web repository. Local development uses Vite on `localhost:5173`; production serves the static build through hosting/CDN. Keeps the short-lived access token in memory and receives an opaque HttpOnly BFF session cookie. |
-| Business API + Web BFF | One FastAPI deployable on port 8000. Owns `/auth/*` browser mediation, all protected product APIs, resource authorization, and the GitHub webhook. |
+| React Web App | Vite on `localhost:5173` locally; Amplify Hosting in the AWS template. Receives only an opaque HttpOnly cookie. |
+| Web BFF | Independent `app.bff:app` process on public port 8000. Owns browser auth and proxies product calls with server-held access tokens. |
+| Business API | Private `app.main:app` on `backend:8000`. Owns protected product APIs, resource authorization, GitHub webhook validation and forwarding to AI/RAG. |
 | Auth Service | Independent FastAPI deployable on port 8001. Owns credentials, Google identity linking, access-token signing, JWKS, refresh rotation, and login throttling. |
 | Debezium CDC | Independent Kafka Connect process. Reads committed inserts from the append-only outbox through PostgreSQL `pgoutput`; it never queries product tables. |
 | Redpanda | Kafka-compatible durable event broker. Owns topics, consumer-group offsets, replay and the dead-letter stream. Local development uses one node; production can use any Kafka-compatible managed provider. |
 | Ingestion Worker | Separate Kafka consumer process with a due-job scheduler thread. The scheduler dispatches coalesced database-source index requests through the outbox; the consumer processes both attachments and due requests. |
 | LiteLLM Gateway | Private OpenAI-compatible service on port 4000. Authenticates model clients and maps `commonplan-embedding-v1` to the pinned physical embedding profile. With the R4 Runpod configuration selected, `commonplan-generation-v1` maps to the account-owned Runpod endpoint without exposing its key to the API or browser. |
-| Retrieval + agentic answer workflow | Runs inside Business API for R4. After API authentication and scope derivation, LangGraph explicitly coordinates PostgreSQL lexical retrieval, query embedding, pgvector retrieval, RRF, repository context expansion, PostgreSQL-score reranking, citation assembly, evidence grading, at most one query rewrite, cited generation, answer grading, and at most one retry. It owns orchestration, not database access or model credentials. |
+| AI/RAG Service | Private `app.ai_rag:app` on `ai-rag:8002`. Rechecks caller identity and workspace/team scope. Runs RetrievalGraph and AnswerGraph and streams NDJSON through Business API and BFF. |
 
 | Runpod Qwen generation runtime | Optional external Serverless vLLM deployment for `Qwen/Qwen3-14B-AWQ`. Scales to zero in development and is reached only by LiteLLM. No endpoint/key is stored in Git. |
 | LiteLLM MCP Tool Gateway | Optional Compose profile on port 4001. Separate config and credential; currently an empty registry with no upstream MCP server or application consumer. |
@@ -40,7 +41,7 @@ claiming any tool integration is complete.
 
 ### R5 AnswerGraph boundary
 
-R5 retains the same deployables and database ownership. Inside Business API, a top-level
+Inside the separate AI/RAG Service, a top-level
 `AnswerGraph` now plans up to three retrieval queries and invokes evidence sources through an
 allow-listed `ToolRegistry`. The only registered implementation is `InternalKnowledgeTool`, which
 runs the existing RetrievalGraph. Results are normalized as tool evidence, deduplicated, model
@@ -68,7 +69,7 @@ Compose uses one physical PostgreSQL server with two databases and independent A
 1. React sends login, refresh, logout, and Google-start requests to the BFF routes on port 8000.
 2. The BFF calls Auth Service over its confidential internal channel. Raw refresh tokens exist only
    transiently in Auth Service and the BFF; Auth stores a hash and the BFF stores an encrypted copy.
-3. React sends its short-lived access JWT directly to protected `/api/v1/*` routes.
+3. React calls the BFF with a session cookie. The BFF loads the encrypted access token and forwards it to the private Business API.
 4. The global router guard verifies RS256 signature, issuer, audience, client, token type, and time
    claims using Auth Service JWKS.
 5. Resource policies then enforce workspace membership, Team membership/role, and resource ownership.
@@ -84,7 +85,7 @@ Compose uses one physical PostgreSQL server with two databases and independent A
    dispatch, then claim a compute lease and index the latest authoritative snapshot. Both paths
    use the same model alias and ACK after processing; failed database generations retain durable
    retry state and terminal failures use the Kafka DLQ. Legacy source events remain compatible.
-10. In R4, Business API derives the authorized scope before entering LangGraph. The graph then runs
+10. Business API authenticates the user and forwards the JWT plus a separate service credential. AI/RAG independently verifies both and derives the authorized scope before entering LangGraph. The graph then runs
     explicit lexical, embedding, vector, RRF, context-expansion, PostgreSQL-score reranking and
     citation nodes. Agentic mode continues by grading evidence, optionally rewriting and repeating
     those retrieval nodes once, then generating and grading cited claims. LiteLLM holds the Runpod

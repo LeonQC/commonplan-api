@@ -16,6 +16,7 @@ from app.config import settings
 from app.database import Base, get_db
 from app.infrastructure.redis import get_redis_client
 from app.main import app
+from app.bff import app as bff
 from app.models import BrowserAuthSession
 from app.schemas import IdentityUserRead, InternalAuthTokenResponse
 from app.services.auth_service_client import get_auth_service_client
@@ -103,7 +104,9 @@ class FakeAuthClient:
 
 
 fake_auth_client = FakeAuthClient()
-app.dependency_overrides[get_auth_service_client] = lambda: fake_auth_client
+bff.dependency_overrides[get_auth_service_client] = lambda: fake_auth_client
+bff.dependency_overrides[get_db] = override_get_db
+browser = TestClient(bff, headers={"Origin": settings.frontend_url})
 
 
 @pytest.fixture(autouse=True)
@@ -111,6 +114,7 @@ def reset_database():
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     client.cookies.clear()
+    browser.cookies.clear()
     fake_auth_client.refresh_values.clear()
     yield
 
@@ -121,22 +125,23 @@ def bearer(token: str = "valid-token") -> dict[str, str]:
 
 def test_health_and_bff_auth_are_public_but_business_api_is_not():
     assert client.get("/health").status_code == 200
-    assert client.get("/auth/google/status").status_code == 200
-    google_login = client.get("/auth/google/login", follow_redirects=False)
+    assert client.get("/auth/google/status").status_code == 404
+    assert browser.get("/auth/google/status").status_code == 200
+    google_login = browser.get("/auth/google/login", follow_redirects=False)
     assert google_login.status_code == 307
     assert google_login.headers["location"].endswith("/auth/google/login")
-    assert client.post("/auth/login", json={}).status_code == 422
+    assert browser.post("/auth/login", json={}).status_code == 422
 
 
-def test_browser_receives_access_token_but_refresh_stays_encrypted_server_side():
-    response = client.post(
+def test_browser_receives_only_opaque_session_and_tokens_stay_encrypted_server_side():
+    response = browser.post(
         "/auth/login",
         json={"email": "ada@example.com", "password": "password"},
     )
     assert response.status_code == 200
-    assert response.json()["access_token"] == "access-login"
+    assert "access_token" not in response.json()
     assert "refresh_token" not in response.json()
-    browser_session = client.cookies.get(settings.bff_session_cookie_name)
+    browser_session = browser.cookies.get(settings.bff_session_cookie_name)
     assert browser_session and browser_session != "refresh-login"
 
     with TestingSession() as db:
@@ -144,41 +149,77 @@ def test_browser_receives_access_token_but_refresh_stays_encrypted_server_side()
         assert stored is not None
         assert stored.encrypted_refresh_token != "refresh-login"
         assert "refresh-login" not in stored.encrypted_refresh_token
+        assert "access-login" not in stored.encrypted_access_token
 
 
 def test_bff_uses_and_rotates_server_side_refresh_token():
-    client.post(
+    browser.post(
         "/auth/login",
         json={"email": "ada@example.com", "password": "password"},
     )
-    old_session = client.cookies.get(settings.bff_session_cookie_name)
-    response = client.post("/auth/refresh")
-    new_session = client.cookies.get(settings.bff_session_cookie_name)
+    old_session = browser.cookies.get(settings.bff_session_cookie_name)
+    response = browser.post("/auth/refresh")
+    new_session = browser.cookies.get(settings.bff_session_cookie_name)
 
     assert response.status_code == 200
-    assert response.json()["access_token"] == "access-rotated"
+    assert "access_token" not in response.json()
     assert "refresh_token" not in response.json()
     assert fake_auth_client.refresh_values == ["refresh-login"]
     assert new_session != old_session
 
 
 def test_bff_rejects_cross_site_auth_requests_and_clears_invalid_session():
-    rejected = client.post(
+    rejected = browser.post(
         "/auth/login",
         headers={"Origin": "https://attacker.example"},
         json={"email": "ada@example.com", "password": "password"},
     )
     assert rejected.status_code == 403
 
-    client.cookies.set(
+    browser.cookies.set(
         settings.bff_session_cookie_name,
         "invalid-session",
         domain="testserver.local",
         path="/auth",
     )
-    invalid = client.post("/auth/refresh")
+    invalid = browser.post("/auth/refresh")
     assert invalid.status_code == 401
-    assert client.cookies.get(settings.bff_session_cookie_name) is None
+    assert browser.cookies.get(settings.bff_session_cookie_name) is None
+
+
+def test_bff_rejects_spoofed_credentials_and_only_forwards_vault_token(monkeypatch):
+    from app import bff as gateway
+    from fastapi import Response
+
+    async def forward(request, base_url, headers):
+        assert headers == {"Authorization": "Bearer access-login"}
+        return Response(status_code=204)
+
+    monkeypatch.setattr(gateway, "forward", forward)
+    spoof = {"Authorization": "Bearer forged", "X-Retrieval-Service": "forged"}
+    assert browser.get("/users/me", headers=spoof).status_code == 401
+    browser.post("/auth/login", json={"email": "ada@example.com", "password": "password"})
+    assert browser.get("/users/me", headers=spoof).status_code == 204
+    assert browser.post("/api/v1/workspaces", headers={"Origin": "https://bad.example"}).status_code == 403
+    assert browser.get("/internal/auth/login").status_code == 404
+    assert browser.post("/auth/logout").status_code == 204
+    assert browser.get("/users/me").status_code == 401
+
+
+def test_ai_rag_requires_service_and_user_identity(monkeypatch):
+    from app.ai_rag import app as rag
+    monkeypatch.setattr(settings, "retrieval_service_secret", "test-only")
+    rag.dependency_overrides[get_db] = override_get_db
+    rag.dependency_overrides[get_access_token_verifier] = lambda: FakeVerifier()
+    path = "/api/v1/workspaces/unknown/retrieval/search"
+    with TestClient(rag) as ai:
+        assert ai.post(path, headers=bearer(), json={"query": "test"}).status_code == 403
+        service = {"X-Retrieval-Service": "test-only"}
+        assert ai.post(path, headers=service, json={"query": "test"}).status_code == 401
+        assert ai.post(path, headers={**service, **bearer()}, json={"query": "test"}).status_code == 403
+        assert ai.get("/users/me").status_code == 404
+    rag.dependency_overrides.pop(get_db)
+    rag.dependency_overrides.pop(get_access_token_verifier)
 
 
 @pytest.mark.parametrize(

@@ -14,6 +14,9 @@ def _boundary_files() -> list[Path]:
             *backend_app.joinpath("operators").glob("*.py"),
             *backend_app.glob("*routes.py"),
             backend_app / "main.py",
+            backend_app / "bff.py",
+            backend_app / "ai_rag.py",
+            backend_app / "retrieval_proxy.py",
             *auth_app.joinpath("services").glob("*.py"),
             auth_app / "main.py",
         ]

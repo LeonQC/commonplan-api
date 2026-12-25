@@ -33,14 +33,14 @@ class IdentityUserRead(BaseModel):
     updated_at: datetime
 
 
-class AuthTokenResponse(BaseModel):
-    access_token: str
-    token_type: str = "Bearer"
+class BrowserSessionResponse(BaseModel):
     expires_in: int
     user: IdentityUserRead
 
 
-class InternalAuthTokenResponse(AuthTokenResponse):
+class InternalAuthTokenResponse(BrowserSessionResponse):
+    access_token: str
+    token_type: str = "Bearer"
     refresh_token: str
 
 

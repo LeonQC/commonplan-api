@@ -48,6 +48,7 @@ class BrowserAuthSession(Base):
     session_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     auth_subject: Mapped[str] = mapped_column(String(36), index=True)
     encrypted_refresh_token: Mapped[str] = mapped_column(String(1024))
+    encrypted_access_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

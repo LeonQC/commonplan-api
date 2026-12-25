@@ -112,18 +112,14 @@ services:
       timeout: 5s
       retries: 10
 
-  backend:
+  bff:
     build:
       context: ./backend
       target: api
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://zhitong:zhitong@db:5432/zhitong}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
-      AUTH_ISSUER: ${AUTH_ISSUER:-http://localhost:8001}
-      AUTH_AUDIENCE: ${AUTH_AUDIENCE:-zhitong-api}
       AUTH_CLIENT_ID: ${AUTH_CLIENT_ID:-zhitong-web}
-      AUTH_JWKS_URL: http://auth-service:8001/.well-known/jwks.json
       AUTH_INTERNAL_URL: http://auth-service:8001
       AUTH_PUBLIC_URL: ${AUTH_PUBLIC_URL:-http://localhost:8001}
       AUTH_INTERNAL_CLIENT_SECRET: ${AUTH_INTERNAL_CLIENT_SECRET:-local-dev-bff-client-change-me}
@@ -133,6 +129,36 @@ services:
       BFF_SESSION_COOKIE_NAME: ${BFF_SESSION_COOKIE_NAME:-zhitong_web_session}
       COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
       COOKIE_SAME_SITE: ${AUTH_COOKIE_SAME_SITE:-lax}
+      OBJECT_STORAGE_DRIVER: ${OBJECT_STORAGE_DRIVER:-local}
+      BUSINESS_API_URL: http://backend:8000
+    command: ["uvicorn", "app.bff:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./backend/app:/app/app
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      target: api
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://zhitong:zhitong@db:5432/zhitong}
+      AUTH_ISSUER: ${AUTH_ISSUER:-http://localhost:8001}
+      AUTH_AUDIENCE: ${AUTH_AUDIENCE:-zhitong-api}
+      AUTH_CLIENT_ID: ${AUTH_CLIENT_ID:-zhitong-web}
+      AUTH_JWKS_URL: http://auth-service:8001/.well-known/jwks.json
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      RETRIEVAL_SERVICE_URL: http://ai-rag:8002
+      RETRIEVAL_ENABLED: ${RETRIEVAL_ENABLED:-true}
+      RETRIEVAL_SERVICE_SECRET: ${RETRIEVAL_SERVICE_SECRET:-local-only-retrieval-change-me}
       SESSION_MAX_AGE_SECONDS: ${SESSION_MAX_AGE_SECONDS:-604800}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITHUB_ALLOWED_OWNER_ID: ${GITHUB_ALLOWED_OWNER_ID:-}
@@ -153,6 +179,32 @@ services:
       ATTACHMENT_URL_TTL_SECONDS: ${ATTACHMENT_URL_TTL_SECONDS:-900}
       KNOWLEDGE_INDEX_QUIET_SECONDS: ${KNOWLEDGE_INDEX_QUIET_SECONDS:-10}
       KNOWLEDGE_INDEX_MAX_WAIT_SECONDS: ${KNOWLEDGE_INDEX_MAX_WAIT_SECONDS:-60}
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    volumes:
+      - ./backend/app:/app/app
+      - attachment_data:/var/lib/commonplan/attachments
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+      auth-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ai-rag:
+    build:
+      context: ./backend
+      target: api
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://zhitong:zhitong@db:5432/zhitong}
+      AUTH_ISSUER: ${AUTH_ISSUER:-http://localhost:8001}
+      AUTH_AUDIENCE: ${AUTH_AUDIENCE:-zhitong-api}
+      AUTH_CLIENT_ID: ${AUTH_CLIENT_ID:-zhitong-web}
+      AUTH_JWKS_URL: http://auth-service:8001/.well-known/jwks.json
+      RETRIEVAL_SERVICE_SECRET: ${RETRIEVAL_SERVICE_SECRET:-local-only-retrieval-change-me}
       INGESTION_EMBEDDING_PROVIDER: ${INGESTION_EMBEDDING_PROVIDER:-model_gateway}
       INGESTION_EMBEDDING_MODEL: ${INGESTION_EMBEDDING_MODEL:-Qwen/Qwen3-Embedding-0.6B}
       INGESTION_EMBEDDING_MODEL_REVISION: ${INGESTION_EMBEDDING_MODEL_REVISION:-97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3}
@@ -168,14 +220,9 @@ services:
       RAG_MAX_CLAIMS: ${RAG_MAX_CLAIMS:-5}
       RAG_MAX_QUERY_REWRITES: ${RAG_MAX_QUERY_REWRITES:-1}
       RAG_MAX_ANSWER_RETRIES: ${RAG_MAX_ANSWER_RETRIES:-1}
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
-    ports:
-      - "8000:8000"
+    command: ["uvicorn", "app.ai_rag:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log"]
     volumes:
       - ./backend/app:/app/app
-      - ./backend/alembic:/app/alembic
-      - ./backend/alembic.ini:/app/alembic.ini
-      - attachment_data:/var/lib/commonplan/attachments
     depends_on:
       backend-migrate:
         condition: service_completed_successfully
@@ -183,6 +230,11 @@ services:
         condition: service_healthy
       model-gateway:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   ingestion-worker:
     build:

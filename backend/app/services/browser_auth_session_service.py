@@ -33,19 +33,36 @@ class BrowserAuthSessionService:
         )
         self.cipher = Fernet(key)
 
-    def create(self, *, auth_subject: str, refresh_token: str) -> str:
+    def create(self, *, auth_subject: str, refresh_token: str, access_token: str) -> str:
         session_id = secrets.token_urlsafe(32)
         self.repository.add(
             BrowserAuthSession(
                 session_hash=hash_session_id(session_id),
                 auth_subject=auth_subject,
                 encrypted_refresh_token=self._encrypt(refresh_token),
+                encrypted_access_token=self._encrypt(access_token),
                 expires_at=datetime.now(timezone.utc)
                 + timedelta(seconds=settings.refresh_token_max_age_seconds),
             )
         )
         self.repository.save_changes()
         return session_id
+
+    def access_token(self, session_id: str | None) -> str:
+        if not session_id:
+            raise InvalidBrowserSession
+        record = self.repository.get(hash_session_id(session_id))
+        if not record or record.revoked_at or not record.encrypted_access_token:
+            raise InvalidBrowserSession
+        expires_at = record.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= datetime.now(timezone.utc):
+            raise InvalidBrowserSession
+        try:
+            return self.cipher.decrypt(record.encrypted_access_token.encode("ascii")).decode()
+        except InvalidToken as exc:
+            raise InvalidBrowserSession from exc
 
     def load_for_refresh(self, session_id: str | None) -> tuple[BrowserAuthSession, str]:
         if not session_id:
@@ -72,12 +89,13 @@ class BrowserAuthSessionService:
         return record, refresh_token
 
     def rotate(
-        self, record: BrowserAuthSession, *, refresh_token: str, auth_subject: str
+        self, record: BrowserAuthSession, *, refresh_token: str, auth_subject: str, access_token: str
     ) -> str:
         session_id = secrets.token_urlsafe(32)
         record.session_hash = hash_session_id(session_id)
         record.auth_subject = auth_subject
         record.encrypted_refresh_token = self._encrypt(refresh_token)
+        record.encrypted_access_token = self._encrypt(access_token)
         record.expires_at = datetime.now(timezone.utc) + timedelta(
             seconds=settings.refresh_token_max_age_seconds
         )

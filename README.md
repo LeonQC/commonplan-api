@@ -4,16 +4,15 @@ The server platform for CommonPlan. This repository contains the Business API an
 
 ## Service boundaries
 
-- `backend/`: Business API and browser-facing BFF on port `8000`
+- `backend/`: independent Web BFF (host port `8000`), Business API (private `backend:8000`) and AI/RAG (private `ai-rag:8002`)
 - `auth_service/`: identity, Google OAuth, access-token signing, refresh-token rotation, and JWKS on port `8001`
 - PostgreSQL: separate `zhitong` and `zhitong_auth` databases
 - Redis: disposable cache for application sessions; it is not an authentication authority
 - Attachment storage: a signed, persistent local file volume in development; private S3-compatible storage in deployment
 
-Every business route is mounted behind the shared fail-closed access-token guard. In the current
-half-BFF topology, the browser keeps a short-lived access JWT in memory and receives an opaque
-HTTP-only BFF session cookie; the raw refresh token remains server-managed. The target BFF split will
-also remove access-token visibility from JavaScript.
+The browser receives only an opaque HttpOnly BFF cookie. The BFF holds encrypted access and refresh
+tokens. Business API verifies the access JWT before product logic; AI/RAG verifies both service
+identity and the user JWT and rechecks retrieval scope. Keep the original .env for existing stacks.
 
 ## Local development
 
@@ -24,7 +23,8 @@ docker compose up --build
 
 Then open:
 
-- Business API docs: <http://localhost:8000/docs>
+- BFF health: <http://localhost:8000/health>
+- Private API docs: `docker compose exec backend python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8000/openapi.json').status)"`
 - Auth Service docs: <http://localhost:8001/docs>
 - Auth Service JWKS: <http://localhost:8001/.well-known/jwks.json>
 
