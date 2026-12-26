@@ -1,8 +1,9 @@
 import json
+import pytest
 
 from app.events import DomainEvent, OutboxEventPublisher
-from app.infrastructure.event_bus import _decode_payload
-from app.ingestion.knowledge_types import SourceMaterial
+from app.infrastructure.event_bus import _decode_payload, decode_knowledge_event
+from app.knowledge_types import INDEX_REQUEST_EVENT, SourceMaterial
 from app.ingestion.renderers import RENDERER_VERSION, render_material
 
 
@@ -65,3 +66,42 @@ def test_debezium_payload_decoder_accepts_expanded_or_string_json():
     payload = {"source_type": "project", "source_id": "project-1"}
     assert _decode_payload(json.dumps(payload).encode()) == payload
     assert _decode_payload(json.dumps(json.dumps(payload))) == payload
+
+
+def test_index_request_event_type_and_generation_survive_debezium_decode():
+    payload = {
+        "event_id": "dispatch-1", "event_type": INDEX_REQUEST_EVENT,
+        "workspace_id": "workspace-1", "source_type": "issue", "source_id": "issue-1",
+        "source_version": 1, "operation": "index", "metadata": {"generation": "g1"},
+    }
+    event = decode_knowledge_event(json.dumps(json.dumps(payload)))
+    assert event.event_type == INDEX_REQUEST_EVENT
+    assert event.metadata == {"generation": "g1"}
+    assert event.event_id == "dispatch-1"
+
+
+def test_consumer_leaves_index_message_unacked_on_infrastructure_failure(monkeypatch):
+    from app.ingestion import worker
+    from app.config import settings
+
+    class Delivery:
+        event = decode_knowledge_event({
+            "event_id": "dispatch-1", "event_type": INDEX_REQUEST_EVENT,
+            "workspace_id": "workspace-1", "source_type": "issue", "source_id": "issue-1",
+            "metadata": {"generation": "g1"},
+        })
+
+        def acknowledge(self):
+            pytest.fail("Infrastructure failure must not commit the offset")
+
+        def dead_letter(self, error):
+            pytest.fail("Must not DLQ without durable terminal job state")
+
+    def unavailable(event):
+        raise ConnectionError("Database unavailable")
+
+    monkeypatch.setattr(settings, "ingestion_max_attempts", 2)
+    monkeypatch.setattr(worker, "process_event", unavailable)
+    monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
+    with pytest.raises(ConnectionError):
+        worker.handle_delivery(Delivery())

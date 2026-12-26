@@ -1,6 +1,7 @@
 # CommonPlan current system architecture
 
-![CommonPlan current system architecture](commonplan-current-architecture.png)
+[Open the current system architecture diagram (HTML)](commonplan-current-architecture.html).
+The PNG is a historical snapshot; use the HTML and the workflow below for current behavior.
 
 This is the code-backed current-state architecture after the KEY-11 ingestion foundation. It is
 intentionally different from the target design: CommonPlan now has local/S3-compatible attachment
@@ -8,8 +9,13 @@ storage, a transactional outbox captured from PostgreSQL WAL by Debezium, a Kafk
 Redpanda event backbone, database and document knowledge ingestion, Docling parsing, a private
 LiteLLM Gateway backed by Qwen/TEI, canonical pgvector rows, and authenticated retrieval endpoints.
 R1 returns ACL-filtered vector and lexical candidates; stacked R2 adds RRF, authorized context
-expansion, explainable local reranking, and a Web Retrieval Lab. It still has no neural reranker,
-citation assembler, generation model, Agentic RAG workflow, or registered MCP tool. An optional empty
+expansion and explainable local reranking. R3 adds bounded citation assembly, structured grounded
+claims, an explicit local-extractive/model-gateway provider boundary, and a Web Retrieval Lab that
+opens the exact evidence behind every claim. R4 moves the complete online hybrid-retrieval sequence
+into explicit LangGraph nodes, then adds a bounded answer workflow and a LiteLLM route prepared for
+a scale-to-zero Runpod Serverless Qwen worker. The endpoint itself is an
+account-owned deployment and is not provisioned by this repository. The system still has no neural
+reranker or registered MCP tool. An optional empty
 LiteLLM MCP gateway profile now makes the future tool boundary independently deployable without
 claiming any tool integration is complete.
 
@@ -17,17 +23,31 @@ claiming any tool integration is complete.
 
 | Unit | Runtime responsibility |
 | --- | --- |
-| React Web App | Browser UI from the separate web repository. Local development uses Vite on `localhost:5173`; production serves the static build through hosting/CDN. Keeps the short-lived access token in memory and receives an opaque HttpOnly BFF session cookie. |
-| Business API + Web BFF | One FastAPI deployable on port 8000. Owns `/auth/*` browser mediation, all protected product APIs, resource authorization, and the GitHub webhook. |
+| React Web App | Vite on `localhost:5173` locally; Amplify Hosting in the AWS template. Receives only an opaque HttpOnly cookie. |
+| Web BFF | Independent `app.bff:app` process on public port 8000. Owns browser auth and proxies product calls with server-held access tokens. |
+| Business API | Private `app.main:app` on `backend:8000`. Owns protected product APIs, resource authorization, GitHub webhook validation and forwarding to AI/RAG. |
 | Auth Service | Independent FastAPI deployable on port 8001. Owns credentials, Google identity linking, access-token signing, JWKS, refresh rotation, and login throttling. |
 | Debezium CDC | Independent Kafka Connect process. Reads committed inserts from the append-only outbox through PostgreSQL `pgoutput`; it never queries product tables. |
 | Redpanda | Kafka-compatible durable event broker. Owns topics, consumer-group offsets, replay and the dead-letter stream. Local development uses one node; production can use any Kafka-compatible managed provider. |
-| Ingestion Worker | Separate Kafka consumer process. Loads authoritative attachments, Issues, Comments, Projects and Project Updates through repositories; renders/parses, chunks, embeds and persists idempotently. |
-| LiteLLM Gateway | Private OpenAI-compatible service on port 4000. Authenticates the worker and maps `commonplan-embedding-v1` to the pinned physical embedding profile. |
+| Ingestion Worker | Separate Kafka consumer process with a due-job scheduler thread. The scheduler dispatches coalesced database-source index requests through the outbox; the consumer processes both attachments and due requests. |
+| LiteLLM Gateway | Private OpenAI-compatible service on port 4000. Authenticates model clients and maps `commonplan-embedding-v1` to the pinned physical embedding profile. With the R4 Runpod configuration selected, `commonplan-generation-v1` maps to the account-owned Runpod endpoint without exposing its key to the API or browser. |
+| AI/RAG Service | Private `app.ai_rag:app` on `ai-rag:8002`. Rechecks caller identity and workspace/team scope. Runs RetrievalGraph and AnswerGraph and streams NDJSON through Business API and BFF. |
+
+| Runpod Qwen generation runtime | Optional external Serverless vLLM deployment for `Qwen/Qwen3-14B-AWQ`. Scales to zero in development and is reached only by LiteLLM. No endpoint/key is stored in Git. |
 | LiteLLM MCP Tool Gateway | Optional Compose profile on port 4001. Separate config and credential; currently an empty registry with no upstream MCP server or application consumer. |
 | Qwen/TEI embedding runtime | Private local model service. Serves the pinned `Qwen/Qwen3-Embedding-0.6B` revision and returns normalized 1,024-dimensional vectors. |
 | PostgreSQL server | One local `db` container hosts the independently owned `zhitong` and `zhitong_auth` databases. Production may place them on separate physical servers without changing ownership. |
 | Initialization and migration jobs | One-shot `db-init`, `backend-migrate`, and `auth-migrate` jobs complete before the long-running services become healthy. |
+
+### R5 AnswerGraph boundary
+
+Inside the separate AI/RAG Service, a top-level
+`AnswerGraph` now plans up to three retrieval queries and invokes evidence sources through an
+allow-listed `ToolRegistry`. The only registered implementation is `InternalKnowledgeTool`, which
+runs the existing RetrievalGraph. Results are normalized as tool evidence, deduplicated, model
+reranked, graded, and used for cited generation. An answer problem retries generation; an evidence
+problem returns to planning and retrieval. This interface supports later MCP, web, or product-API
+adapters without claiming that any of those tools are currently implemented.
 
 ## Storage ownership
 
@@ -49,20 +69,27 @@ Compose uses one physical PostgreSQL server with two databases and independent A
 1. React sends login, refresh, logout, and Google-start requests to the BFF routes on port 8000.
 2. The BFF calls Auth Service over its confidential internal channel. Raw refresh tokens exist only
    transiently in Auth Service and the BFF; Auth stores a hash and the BFF stores an encrypted copy.
-3. React sends its short-lived access JWT directly to protected `/api/v1/*` routes.
+3. React calls the BFF with a session cookie. The BFF loads the encrypted access token and forwards it to the private Business API.
 4. The global router guard verifies RS256 signature, issuer, audience, client, token type, and time
    claims using Auth Service JWKS.
 5. Resource policies then enforce workspace membership, Team membership/role, and resource ownership.
 6. Services and optional operators call repository protocols. Only repository implementations access
    SQLAlchemy or PostgreSQL; architecture tests enforce this boundary.
-7. Every indexable mutation writes product state and a `knowledge.source.*` outbox row in the same
-   transaction. The service-facing `EventPublisher` persists only to that outbox; it never calls Kafka.
+7. Attachments commit product state and a `knowledge.source.*` outbox row. Structured sources
+   commit product state and a per-source index job, without emitting a redundant source event.
+   The scheduler checks due jobs every five seconds and commits the dispatch ID and
+   `knowledge.index.requested` outbox row together. Neither Business API nor scheduler directly calls Kafka.
 8. Debezium tails PostgreSQL WAL and routes committed outbox inserts to
    `commonplan.knowledge.v1` in Redpanda. The worker consumes with a durable consumer group.
-9. Attachment events take the Docling path. Issue, Comment, Project and Project Update events use a
-   deterministic Markdown renderer. Both paths chunk and embed through the same model alias. The
-   worker commits the Kafka offset only after its repository transaction succeeds; exhausted events
-   go to `commonplan.knowledge.dlq.v1`.
+9. Attachment events take the Docling path; index-request events validate the current generation and
+   dispatch, then claim a compute lease and index the latest authoritative snapshot. Both paths
+   use the same model alias and ACK after processing; failed database generations retain durable
+   retry state and terminal failures use the Kafka DLQ. Legacy source events remain compatible.
+10. Business API authenticates the user and forwards the JWT plus a separate service credential. AI/RAG independently verifies both and derives the authorized scope before entering LangGraph. The graph then runs
+    explicit lexical, embedding, vector, RRF, context-expansion, PostgreSQL-score reranking and
+    citation nodes. Agentic mode continues by grading evidence, optionally rewriting and repeating
+    those retrieval nodes once, then generating and grading cited claims. LiteLLM holds the Runpod
+    credential and forwards only model requests; unsupported answers return as insufficient evidence.
 
 LiteLLM and TEI are deliberately separate deployables. LiteLLM authenticates and routes the stable
 alias; TEI loads the pinned Qwen weights and performs inference. Vectors return to the worker, and the
@@ -81,10 +108,13 @@ worker's repository—not either model component—writes pgvector rows.
 The offline ingestion foundation includes attachments and high-context database records, but it deliberately stops before search. There is no
 R1 includes HNSW/full-text/trigram indexes, same-profile query embedding, and an ACL-filtered
 candidate search endpoint. R2 adds RRF fusion, parent/neighbor expansion, and deterministic local
-reranking. It does not yet include a neural reranker, citation assembly, or an answer-generation model. LiteLLM is implemented locally for the embedding
-path; production gateway PostgreSQL/virtual keys, budgets, and multi-replica governance remain a
-deployment follow-up. Any future diagram must continue to distinguish implemented ingestion from
-proposed online retrieval and generation.
+reranking. R3 assembles bounded evidence only from those authorized results, validates claim-level
+citations and returns either an evidence-only preview or a structured answer from an explicitly
+configured LiteLLM alias. R4 implements full retrieval plus bounded answer orchestration in
+LangGraph, together with the Runpod routing
+configuration. No generation runtime is bundled locally, and no remote endpoint is considered active
+until an operator supplies the ignored secret and verifies it. Neural reranking plus production
+gateway PostgreSQL/virtual keys, budgets, and multi-replica governance remain follow-up work.
 
 The optional `tool-gateway` is scaffolding only. It proves that the MCP security plane can run as a
 separate deployment, but it does not yet hold user OAuth tokens, expose application-approved tools,

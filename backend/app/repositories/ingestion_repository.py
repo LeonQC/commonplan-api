@@ -6,7 +6,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.ingestion.chunking import count_tokens
-from app.ingestion.embedding_profiles import embedding_profile_key
+from app.embedding_profiles import embedding_profile_key
 from app.ingestion.types import AttachmentScope, ChunkDraft, ParsedDocument
 from app.models import (
     DocumentIngestion,
@@ -182,6 +182,7 @@ class IngestionRepository:
         profile = self.db.get(EmbeddingProfile, ingestion.embedding_profile_id)
         if profile is None:
             raise ValueError("Embedding profile disappeared while processing")
+        embedding_rows = []
         for chunk, embedding in zip(chunks, embeddings, strict=True):
             node_id = str(uuid.uuid4())
             content_hash = sha256(chunk.content.encode()).hexdigest()
@@ -207,13 +208,17 @@ class IngestionRepository:
                 heading_path=chunk.heading_path,
                 node_metadata=chunk.metadata,
             ))
-            self.db.add(KnowledgeEmbedding(
+            embedding_rows.append(KnowledgeEmbedding(
                 knowledge_node_id=node_id,
                 embedding_profile_id=ingestion.embedding_profile_id,
                 embedding_profile_key=profile.profile_key,
                 content_hash=content_hash,
                 embedding=embedding,
             ))
+        # Persist parents first before scheduling inserts into the FK-backed
+        # embedding table. No intermediate commit; the index stays atomic.
+        self.db.flush()
+        self.db.add_all(embedding_rows)
         ingestion.status = "ready"
         ingestion.completed_at = datetime.now(timezone.utc)
         source.status = "ready"

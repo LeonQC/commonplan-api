@@ -5,6 +5,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    business_api_url: str = "http://backend:8000"
+    retrieval_service_url: str = "http://ai-rag:8002"
+    retrieval_service_secret: str = ""
+    retrieval_enabled: bool = True
     database_url: str = "postgresql+psycopg://zhitong:zhitong@db:5432/zhitong"
     frontend_url: str = "http://localhost:5173"
     redis_url: str = "redis://redis:6379/0"
@@ -17,6 +21,8 @@ class Settings(BaseSettings):
     auth_internal_client_secret: str = "local-dev-bff-client-change-me"
     auth_access_token_max_age_seconds: int = 15 * 60
     refresh_token_max_age_seconds: int = 60 * 60 * 24 * 30
+    bff_session_idle_seconds: int = 7 * 86400
+    bff_session_absolute_seconds: int = 30 * 86400
     bff_token_encryption_secret: str = "local-dev-refresh-vault-change-me"
     bff_session_cookie_name: str = "zhitong_web_session"
     cookie_secure: bool = False
@@ -35,12 +41,16 @@ class Settings(BaseSettings):
     object_storage_public_endpoint: str = "https://s3.amazonaws.com"
     object_storage_region: str = "us-east-1"
     object_storage_bucket: str = "commonplan-attachments"
-    object_storage_access_key: str = "commonplan"
-    object_storage_secret_key: str = "commonplan-local-secret"
+    object_storage_access_key: str = ""
+    object_storage_secret_key: str = ""
     attachment_upload_max_bytes: int = 25 * 1024 * 1024
     attachment_url_ttl_seconds: int = 15 * 60
     ingestion_worker_id: str = "ingestion-worker-1"
     ingestion_max_attempts: int = 5
+    knowledge_index_quiet_seconds: int = 10
+    knowledge_index_max_wait_seconds: int = 60
+    knowledge_index_poll_seconds: int = 5
+    knowledge_index_lease_seconds: int = 1800
     event_bus_bootstrap_servers: str = "redpanda:9092"
     event_bus_topic: str = "commonplan.knowledge.v1"
     event_bus_dlq_topic: str = "commonplan.knowledge.dlq.v1"
@@ -67,14 +77,37 @@ class Settings(BaseSettings):
     model_gateway_base_url: str = "http://model-gateway:4000/v1"
     model_gateway_api_key: str = ""
     model_gateway_embedding_alias: str = "commonplan-embedding-v1"
+    model_gateway_generation_alias: str = "commonplan-generation-v1"
+    rag_answer_provider: Literal["extractive", "model_gateway"] = "extractive"
+    rag_answer_strategy: Literal["single_pass", "agentic"] = "single_pass"
+    # Runpod scale-to-zero workers can spend several minutes loading model
+    # weights before the first request reaches vLLM. Keep this longer than the
+    # gateway provider timeout so the API can return the actual provider result.
+    rag_generation_timeout_seconds: float = 390
+    rag_max_citations: int = 6
+    rag_max_claims: int = 5
+    rag_max_query_rewrites: int = 1
+    rag_max_answer_retries: int = 1
     openai_api_key: str = ""
 
     @model_validator(mode="after")
     def validate_cookie_settings(self) -> "Settings":
+        if not 0 < self.bff_session_idle_seconds <= self.bff_session_absolute_seconds:
+            raise ValueError("BFF session idle limit must be positive and no greater than the absolute limit")
         if self.cookie_same_site == "none" and not self.cookie_secure:
             raise ValueError("SameSite=None cookies require COOKIE_SECURE=true")
         if self.ingestion_embedding_dimensions < 1:
             raise ValueError("INGESTION_EMBEDDING_DIMENSIONS must be positive")
+        if self.rag_max_citations < 1 or self.rag_max_claims < 1:
+            raise ValueError("RAG citation and claim limits must be positive")
+        if self.rag_max_query_rewrites < 0 or self.rag_max_answer_retries < 0:
+            raise ValueError("RAG retry limits cannot be negative")
+        if self.rag_answer_strategy == "agentic" and self.rag_answer_provider != "model_gateway":
+            raise ValueError("Agentic answers require RAG_ANSWER_PROVIDER=model_gateway")
+        if not (0 <= self.knowledge_index_quiet_seconds <= self.knowledge_index_max_wait_seconds):
+            raise ValueError("Invalid knowledge index debounce window")
+        if min(self.knowledge_index_poll_seconds, self.knowledge_index_lease_seconds, self.ingestion_max_attempts) < 1:
+            raise ValueError("Knowledge index intervals and attempts must be positive")
         return self
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)

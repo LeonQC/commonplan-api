@@ -1,5 +1,7 @@
 import os
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
+import uuid
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -14,7 +16,9 @@ from app.models import (
     Team,
     User,
     Workspace,
+    KnowledgeIndexJob,
 )
+from app.repositories.knowledge_index_job_repository import KnowledgeIndexJobRepository
 from app.repositories.retrieval_repository import SqlAlchemyRetrievalRepository
 from app.retrieval.types import RetrievalScope
 
@@ -29,6 +33,52 @@ pytestmark = pytest.mark.skipif(
     not DATABASE_URL,
     reason="TEST_DATABASE_URL is required for PostgreSQL retrieval integration tests",
 )
+
+
+def test_durable_index_jobs_claim_different_rows_with_skip_locked():
+    from sqlalchemy import select
+    engine = create_engine(DATABASE_URL)
+    workspace_id, first_id, second_id = (str(uuid.uuid4()) for _ in range(3))
+    address = f"{workspace_id}@test.invalid"
+    now = datetime.now(timezone.utc)
+    try:
+        with Session(engine) as db:
+            user = User(email=address, name="Queue test", is_deleted=False)
+            db.add(user)
+            db.flush()
+            db.add(Workspace(id=workspace_id, slug=workspace_id, name="Queue test", created_by_user_id=user.id))
+            db.flush()
+            repo = KnowledgeIndexJobRepository(db)
+            for source_id in (first_id, second_id):
+                repo.enqueue(source_type="issue", source_id=source_id, workspace_id=workspace_id,
+                             generation=str(uuid.uuid4()), operation="upsert", now=now)
+            db.commit()
+        with Session(engine) as locked, Session(engine) as worker, Session(engine) as mutation:
+            locked.scalar(select(KnowledgeIndexJob).where(
+                KnowledgeIndexJob.source_id == first_id).with_for_update())
+            repo = KnowledgeIndexJobRepository(worker)
+            event = repo.dispatch_due(now=now + timedelta(seconds=65))
+            claim = repo.claim_dispatched(event, now=now + timedelta(seconds=65))
+            assert claim and claim.source_id == second_id
+            assert repo.dispatch_due(now=now + timedelta(seconds=66)) is None
+            KnowledgeIndexJobRepository(mutation).enqueue(
+                source_type="issue", source_id=second_id, workspace_id=workspace_id,
+                operation="upsert", now=now + timedelta(seconds=67))
+            mutation.commit()
+            assert not repo.lock_current(claim)
+            locked.rollback()
+            assert repo.dispatch_due(now=now + timedelta(seconds=68)).source_id == first_id
+    finally:
+        with Session(engine) as cleanup:
+            workspace = cleanup.get(Workspace, workspace_id)
+            if workspace:
+                cleanup.delete(workspace)
+                cleanup.flush()
+            user = cleanup.scalar(select(User).where(User.email == address))
+            if user:
+                cleanup.delete(user)
+            cleanup.commit()
+        engine.dispose()
 
 
 def _alembic_config():
@@ -271,6 +321,7 @@ def test_postgres_search_rejects_other_teams_and_embedding_spaces():
 
             assert [hit.node_id for hit in vector_hits] == ["authorized-node"]
             assert [hit.node_id for hit in lexical_hits] == ["authorized-node"]
+            assert 0.0 <= lexical_hits[0].score <= 1.0
             assert vector_hits[0].citation_target == "project:retrieval-project"
             assert [row.passage_id for row in contexts["authorized-node"]] == [
                 "authorized-neighbor"
@@ -279,6 +330,13 @@ def test_postgres_search_rejects_other_teams_and_embedding_spaces():
             assert db.execute(text(
                 "SELECT current_setting('hnsw.iterative_scan')"
             )).scalar_one() == "strict_order"
+            # No indexing job has run since the project was archived. Even
+            # though the old nodes still exist, they must not be retrievable.
+            db.get(Project, "retrieval-project").archived_at = datetime.now(timezone.utc)
+            db.flush()
+            assert repository.vector_search(query_vector, canonical_profile.profile_key, scope, 5) == []
+            assert repository.lexical_search("TA-12 ONNX", scope, 5) == []
+            assert not repository.expand_context(["authorized-node"], scope, 1, True)
     finally:
         transaction.rollback()
         connection.close()

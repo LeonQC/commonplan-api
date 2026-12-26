@@ -1,6 +1,7 @@
 # CommonPlan target full-system architecture
 
-![CommonPlan target full-system architecture](commonplan-target-architecture.png)
+[Open the target system architecture diagram (HTML)](commonplan-target-architecture.html).
+The PNG is a historical snapshot; use the HTML for the current design.
 
 This diagram is the expected production direction, not a claim about today's deployment. Each box is
 tagged by delivery maturity: **Existing**, **Planned split**, **Proposed RAG**, or **Managed**.
@@ -33,20 +34,23 @@ data proves that boundary is valuable.
 
 ### 4. Use a Kafka-compatible event backbone without coupling business services to Kafka
 
-CommonPlan uses a transactional outbox plus Debezium CDC so product mutations and events commit
-atomically. Debezium reads committed inserts from PostgreSQL WAL and publishes them to a
+CommonPlan uses durable index jobs and a transactional outbox plus Debezium CDC, so product mutations
+and their corresponding indexing intent commit atomically. Debezium reads committed outbox inserts from PostgreSQL WAL and publishes them to a
 Kafka-compatible broker. Local development uses a single-node Redpanda deployment; production can
 select Redpanda Cloud, Confluent, Aiven or MSK through connection configuration. Business services
 depend only on an `EventPublisher` whose current implementation appends to the caller's database
 transaction; they never hold broker clients or perform dual writes.
 
-The outbox is append-only. Delivery attempts and progress belong to broker consumer offsets, retry
-logic and a DLQ. At-least-once delivery is handled through source versions, content hashes and unique
-source/chunk identities.
+The outbox is append-only. Attachment delivery uses broker offsets, retries and a DLQ.
+Database-source updates mark a durable per-source index job in the business transaction instead
+of publishing a redundant source event. The scheduler merges rapid edits and atomically dispatches
+one `knowledge.index.requested` outbox event for the due generation. The Kafka consumer runs
+ingestion for both source types. Dispatch/generation/lease fencing and unique source/chunk
+identities make publication safe.
 
 ### 5. Add RAG with explicit application, data, and model-runtime boundaries
 
-- **Ingestion & Background Workers**: consume durable Kafka index events; load original objects and
+- **Ingestion & Background Workers**: schedule due database jobs into the outbox; consume durable Kafka attachment and index-request events; load original objects and
   authoritative database records through repositories; parse or render,
   normalize, chunk, embed, version, and upsert full-text/vector indexes; retry idempotently.
 - **AI/RAG Service**: accept an already-authorized user/workspace/team context from Business API;
@@ -86,9 +90,11 @@ it through repositories and AI/RAG Service reads it with mandatory authorization
 Current delivery status is narrower than this target: object storage, parent pages, ACL-scoped
 knowledge nodes, profile-versioned pgvector embeddings, the local LiteLLM-to-TEI embedding path,
 HNSW/full-text/trigram indexes, same-profile query embedding, authorized candidate retrieval, RRF,
-context expansion, explainable local reranking, and the Retrieval Lab are implemented. Neural
-reranking, citations, generation, Agentic RAG, and the
-production gateway control plane are not. See the staged production
+context expansion, explainable local reranking, bounded evidence assembly, claim-level citations,
+the answer-provider boundary, Retrieval Lab, and bounded LangGraph orchestration are implemented.
+The LiteLLM generation adapter and Runpod Serverless route are code-complete; creating the
+account-owned endpoint and supplying its secret remain deployment actions. Neural reranking and the
+production gateway control plane are not implemented. See the staged production
 work in the [model gateway decision](model-gateway-decision.md).
 
 Ingestion and online retrieval are intentionally separate paths. A document may be indexed again

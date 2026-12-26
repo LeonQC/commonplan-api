@@ -2,12 +2,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.auth_routes import router as auth_router
 from app.auth import CurrentUser, SelfUser, get_current_user
-from app.config import settings
 from app.infrastructure.redis import create_redis_client
 from app.models import User
 from app.schemas import UserRead, UserUpdate
@@ -22,7 +19,7 @@ from app.view_notification_routes import router as view_notification_router
 from app.github_routes import router as github_router, webhook_router as github_webhook_router
 from app.attachment_routes import router as attachment_router
 from app.storage_routes import router as storage_router
-from app.retrieval_routes import router as retrieval_router
+from app.retrieval_proxy import router as retrieval_router
 
 
 @asynccontextmanager
@@ -61,24 +58,6 @@ async def session_store_unavailable_handler(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"detail": "Session service unavailable"},
     )
-
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[settings.frontend_url],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-@app.middleware("http")
-async def prevent_auth_response_caching(request: Request, call_next):
-    response = await call_next(request)
-    if request.url.path.startswith("/auth/"):
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["Pragma"] = "no-cache"
-    return response
 
 
 @app.get("/health")
@@ -135,7 +114,6 @@ def delete_user(
     user_service.soft_delete(user)
 
 
-app.include_router(auth_router)
 app.include_router(github_webhook_router)
 app.include_router(storage_router)
 app.include_router(business_router)

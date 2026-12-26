@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database import DbSession
-from app.models import BrowserAuthSession
+from app.browser_session import BrowserAuthSession
 
 
 class BrowserAuthSessionRepository(Protocol):

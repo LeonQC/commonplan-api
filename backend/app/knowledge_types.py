@@ -1,5 +1,7 @@
 from dataclasses import dataclass, field
 
+INDEX_REQUEST_EVENT = "knowledge.index.requested"
+
 
 @dataclass(frozen=True)
 class KnowledgeEvent:
@@ -10,6 +12,7 @@ class KnowledgeEvent:
     source_version: int
     operation: str
     metadata: dict = field(default_factory=dict)
+    event_type: str | None = None
 
 
 @dataclass(frozen=True)

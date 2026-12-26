@@ -9,6 +9,8 @@ from app.database import DbSession
 from app.models import (
     DocumentPage,
     EmbeddingProfile,
+    FileAsset, Issue, IssueComment, Project, ProjectUpdate, Team,
+    IssueAttachment, ProjectAttachment,
     KnowledgeEmbedding,
     KnowledgeNode,
     KnowledgeSource,
@@ -106,8 +108,12 @@ class SqlAlchemyRetrievalRepository:
     ) -> list[SearchHit]:
         document = func.to_tsvector("simple", KnowledgeNode.content)
         tsquery = func.plainto_tsquery("simple", query)
+        # Normalization 32 maps cover-density rank to rank / (rank + 1), keeping
+        # it on the same bounded 0..1 scale as pg_trgm similarity. The resulting
+        # database score can therefore be used by the fusion reranker without
+        # query-specific min/max normalization in the service layer.
         rank = func.greatest(
-            func.ts_rank_cd(document, tsquery),
+            func.ts_rank_cd(document, tsquery, 32),
             func.similarity(KnowledgeNode.content, query),
         )
         escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -220,6 +226,48 @@ class SqlAlchemyRetrievalRepository:
 
     @staticmethod
     def _scope_predicates(scope: RetrievalScope) -> tuple:
+        # Indexed ACL/scope is denormalized and may lag behind a business edit.
+        # Validate the live parent and deletion state in every retrieval query.
+        live_issue = select(Issue.id).where(
+            Issue.id == KnowledgeNode.issue_id,
+            Issue.workspace_id == KnowledgeNode.workspace_id,
+            Issue.team_id == KnowledgeNode.team_id,
+            # Issue attachments intentionally do not inherit project_id.
+            or_(KnowledgeSource.source_type == "attachment",
+                Issue.project_id.is_not_distinct_from(KnowledgeNode.project_id)),
+            Issue.archived_at.is_(None),
+        ).correlate(KnowledgeNode, KnowledgeSource).exists()
+        live_project = select(Project.id).join(Team, Team.id == Project.team_id).where(
+            Project.id == KnowledgeNode.project_id,
+            Project.team_id == KnowledgeNode.team_id,
+            Team.workspace_id == KnowledgeNode.workspace_id,
+            Project.archived_at.is_(None),
+        ).correlate(KnowledgeNode).exists()
+        live_comment = select(IssueComment.id).where(
+            IssueComment.id == KnowledgeSource.source_id,
+            IssueComment.issue_id == KnowledgeNode.issue_id,
+            IssueComment.deleted_at.is_(None),
+        ).correlate(KnowledgeSource, KnowledgeNode).exists()
+        live_update = select(ProjectUpdate.id).where(
+            ProjectUpdate.id == KnowledgeSource.source_id,
+            ProjectUpdate.project_id == KnowledgeNode.project_id,
+        ).correlate(KnowledgeSource, KnowledgeNode).exists()
+        file_link = or_(
+            select(IssueAttachment.file_asset_id).where(
+                IssueAttachment.file_asset_id == FileAsset.id,
+                IssueAttachment.issue_id == KnowledgeNode.issue_id,
+            ).correlate(FileAsset, KnowledgeNode).exists(),
+            select(ProjectAttachment.file_asset_id).where(
+                ProjectAttachment.file_asset_id == FileAsset.id,
+                ProjectAttachment.project_id == KnowledgeNode.project_id,
+            ).correlate(FileAsset, KnowledgeNode).exists(),
+        )
+        live_file = select(FileAsset.id).where(
+            FileAsset.id == KnowledgeSource.source_id,
+            FileAsset.workspace_id == KnowledgeNode.workspace_id,
+            FileAsset.deleted_at.is_(None),
+            FileAsset.upload_status == "ready", file_link,
+        ).correlate(KnowledgeSource, KnowledgeNode).exists()
         predicates = [
             KnowledgeNode.workspace_id == scope.workspace_id,
             KnowledgeNode.team_id.in_(scope.team_ids),
@@ -228,6 +276,11 @@ class SqlAlchemyRetrievalRepository:
             KnowledgeNode.indexable.is_(True),
             KnowledgeSource.status == "ready",
             KnowledgeSource.deleted_at.is_(None),
+            or_(KnowledgeNode.issue_id.is_(None), live_issue),
+            or_(KnowledgeNode.project_id.is_(None), live_project),
+            or_(KnowledgeSource.source_type != "issue_comment", live_comment),
+            or_(KnowledgeSource.source_type != "project_update", live_update),
+            or_(KnowledgeSource.source_type != "attachment", live_file),
         ]
         if scope.project_id is not None:
             predicates.append(KnowledgeNode.project_id == scope.project_id)

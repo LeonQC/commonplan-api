@@ -1,13 +1,14 @@
 import base64
 import hashlib
 import secrets
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends
 from app.config import settings
-from app.models import BrowserAuthSession
+from app.browser_session import BrowserAuthSession
 from app.repositories.browser_auth_session_repository import (
     BrowserAuthSessionRepository,
     BrowserAuthSessionRepositoryDep,
@@ -16,6 +17,33 @@ from app.repositories.browser_auth_session_repository import (
 
 class InvalidBrowserSession(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class SessionCookie:
+    value: str
+    max_age: int
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc(value: datetime) -> datetime:
+    # SQLite returns naive datetimes; PostgreSQL stores timezone-aware values.
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def _absolute_deadline(created: datetime) -> datetime:
+    return _utc(created) + timedelta(seconds=settings.bff_session_absolute_seconds)
+
+
+def _rotation_deadline(created: datetime, now: datetime) -> datetime:
+    return min(_absolute_deadline(created), now + timedelta(seconds=settings.refresh_token_max_age_seconds))
+
+
+def _cookie(session_id: str, deadline: datetime, now: datetime) -> SessionCookie:
+    return SessionCookie(session_id, max(0, int((deadline - now).total_seconds())))
 
 
 def hash_session_id(session_id: str) -> str:
@@ -33,59 +61,85 @@ class BrowserAuthSessionService:
         )
         self.cipher = Fernet(key)
 
-    def create(self, *, auth_subject: str, refresh_token: str) -> str:
+    def create(self, *, auth_subject: str, refresh_token: str, access_token: str) -> SessionCookie:
         session_id = secrets.token_urlsafe(32)
+        now = _now()
+        deadline = _rotation_deadline(now, now)
         self.repository.add(
             BrowserAuthSession(
                 session_hash=hash_session_id(session_id),
                 auth_subject=auth_subject,
                 encrypted_refresh_token=self._encrypt(refresh_token),
-                expires_at=datetime.now(timezone.utc)
-                + timedelta(seconds=settings.refresh_token_max_age_seconds),
+                encrypted_access_token=self._encrypt(access_token),
+                created_at=now,
+                updated_at=now,
+                expires_at=deadline,
             )
         )
         self.repository.save_changes()
-        return session_id
+        return _cookie(session_id, deadline, now)
 
-    def load_for_refresh(self, session_id: str | None) -> tuple[BrowserAuthSession, str]:
+    def _active_session(self, session_id: str | None) -> tuple[BrowserAuthSession, datetime]:
         if not session_id:
             raise InvalidBrowserSession
+        # Serialize activity and rotation so an old cookie cannot touch a rotated session.
         record = self.repository.get_for_update(hash_session_id(session_id))
-        now = datetime.now(timezone.utc)
         if record is None or record.revoked_at is not None:
             raise InvalidBrowserSession
-        expires_at = record.expires_at
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-        if expires_at <= now:
-            record.revoked_at = now
-            self.repository.save_changes()
+        now = _now()
+        deadline = min(
+            _utc(record.expires_at),
+            _absolute_deadline(record.created_at),
+            _utc(record.updated_at) + timedelta(seconds=settings.bff_session_idle_seconds),
+        )
+        if now >= deadline:
+            self.revoke(record)
             raise InvalidBrowserSession
+        return record, now
+
+    def access_token(self, session_id: str | None) -> str:
+        record, now = self._active_session(session_id)
+        if not record.encrypted_access_token:
+            raise InvalidBrowserSession
+        try:
+            token = self.cipher.decrypt(record.encrypted_access_token.encode("ascii")).decode()
+        except InvalidToken as exc:
+            raise InvalidBrowserSession from exc
+        record.updated_at = now
+        self.repository.save_changes()
+        return token
+
+    def load_for_refresh(self, session_id: str | None) -> tuple[BrowserAuthSession, str]:
+        record, _ = self._active_session(session_id)
         try:
             refresh_token = self.cipher.decrypt(
                 record.encrypted_refresh_token.encode("ascii")
             ).decode("utf-8")
         except InvalidToken as exc:
-            record.revoked_at = now
-            self.repository.save_changes()
+            self.revoke(record)
             raise InvalidBrowserSession from exc
         return record, refresh_token
 
     def rotate(
-        self, record: BrowserAuthSession, *, refresh_token: str, auth_subject: str
-    ) -> str:
+        self, record: BrowserAuthSession, *, refresh_token: str, auth_subject: str, access_token: str
+    ) -> SessionCookie:
+        now = _now()
+        deadline = _rotation_deadline(record.created_at, now)
+        if now >= min(deadline, _utc(record.expires_at)):
+            self.revoke(record)
+            raise InvalidBrowserSession
         session_id = secrets.token_urlsafe(32)
         record.session_hash = hash_session_id(session_id)
         record.auth_subject = auth_subject
         record.encrypted_refresh_token = self._encrypt(refresh_token)
-        record.expires_at = datetime.now(timezone.utc) + timedelta(
-            seconds=settings.refresh_token_max_age_seconds
-        )
+        record.encrypted_access_token = self._encrypt(access_token)
+        record.updated_at = now
+        record.expires_at = deadline
         self.repository.save_changes()
-        return session_id
+        return _cookie(session_id, deadline, now)
 
     def revoke(self, record: BrowserAuthSession) -> None:
-        record.revoked_at = datetime.now(timezone.utc)
+        record.revoked_at = _now()
         self.repository.save_changes()
 
     def _encrypt(self, refresh_token: str) -> str:

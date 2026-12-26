@@ -1,4 +1,4 @@
-from app.ingestion.knowledge_types import SourceMaterial
+from app.knowledge_types import SourceMaterial
 from app.ingestion.types import ParsedDocument, ParsedPage
 
 

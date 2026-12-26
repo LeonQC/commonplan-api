@@ -4,16 +4,21 @@ The server platform for CommonPlan. This repository contains the Business API an
 
 ## Service boundaries
 
-- `backend/`: Business API and browser-facing BFF on port `8000`
+- `backend/`: independent Web BFF (host port `8000`), Business API (private `backend:8000`) and AI/RAG (private `ai-rag:8002`)
 - `auth_service/`: identity, Google OAuth, access-token signing, refresh-token rotation, and JWKS on port `8001`
 - PostgreSQL: separate `zhitong` and `zhitong_auth` databases
 - Redis: disposable cache for application sessions; it is not an authentication authority
 - Attachment storage: a signed, persistent local file volume in development; private S3-compatible storage in deployment
 
-Every business route is mounted behind the shared fail-closed access-token guard. In the current
-half-BFF topology, the browser keeps a short-lived access JWT in memory and receives an opaque
-HTTP-only BFF session cookie; the raw refresh token remains server-managed. The target BFF split will
-also remove access-token visibility from JavaScript.
+The browser receives only an opaque HttpOnly BFF cookie. The BFF holds encrypted access and refresh
+tokens. Business API verifies the access JWT before product logic; AI/RAG verifies both service
+identity and the user JWT and rechecks retrieval scope. Keep the original .env for existing stacks.
+
+The BFF enforces a seven-day idle timeout and a 30-day absolute lifetime from the initial login
+(`BFF_SESSION_IDLE_SECONDS` and `BFF_SESSION_ABSOLUTE_SECONDS`). Authenticated business calls and
+successful refreshes update activity. Refresh rotates the cookie and tokens but never resets the
+original login time. The browser's cookie lifetime is capped at the remaining absolute lifetime.
+These limits apply to existing sessions using their stored timestamps, not Redis application sessions.
 
 ## Local development
 
@@ -22,9 +27,20 @@ cp .env.example .env
 docker compose up --build
 ```
 
+The backend images use separate `bff`, `api`, `rag` and `ingestion` build targets.
+Compose does not mount the full backend source over these images. After editing only
+the BFF, use `docker compose up -d --build --no-deps bff` against an already running stack.
+For Business API use `backend`; for AI/RAG use `ai-rag`. Rebuild all affected services for
+shared changes. The API image also supplies the one-off migration task.
+
+Run `python3 scripts/verify-image-isolation.py --check-change` to boot the three HTTP
+images without source mounts or external networking and verify that a BFF-only edit
+in a temporary copy does not change the API or RAG image IDs.
+
 Then open:
 
-- Business API docs: <http://localhost:8000/docs>
+- BFF health: <http://localhost:8000/health>
+- Private API docs: `docker compose exec backend python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8000/openapi.json').status)"`
 - Auth Service docs: <http://localhost:8001/docs>
 - Auth Service JWKS: <http://localhost:8001/.well-known/jwks.json>
 
@@ -73,7 +89,18 @@ flows. Product data/API design starts at [`docs/data-model/README.md`](docs/data
 the staged implementation plan is in [`docs/implementation/milestones.md`](docs/implementation/milestones.md).
 The AI boundary and LiteLLM/Bifrost decision are documented separately in the
 [model-gateway decision](docs/architecture/model-gateway-decision.md). The local embedding path is
-implemented through LiteLLM; production virtual keys, gateway persistence, generation, reranking, and
-R1 online retrieval exposes authorization-scoped vector and lexical candidate rankings. Stacked R2
-adds RRF fusion, parent/neighbor expansion, explainable local reranking, and a Retrieval Lab in the
-Web repository. Neural reranking, citations, answer generation, and Agentic RAG remain later work.
+implemented through LiteLLM. R1 exposes authorization-scoped vector and lexical candidates; R2 adds
+RRF fusion, parent/neighbor expansion, PostgreSQL lexical-score reranking, and Retrieval Lab diagnostics.
+R3 now assembles bounded evidence, returns claim-level citations, rejects unknown or missing source
+IDs, and supports an explicit local extractive or LiteLLM generation provider. R4 moves lexical
+retrieval, query embedding, vector retrieval, RRF, context expansion, reranking and citation assembly
+into explicit LangGraph nodes, then grades evidence, performs at most one query rewrite, generates
+cited claims, and performs at most one answer retry. The generation alias is ready to route through LiteLLM to a
+Runpod Serverless Qwen worker; no Runpod credential or model endpoint is committed to the repository.
+R5 wraps that RetrievalGraph in a top-level AnswerGraph with bounded planning, a retrieval-tool
+registry, multi-query decomposition, model reranking, evidence grading, grounded generation, and
+three-way answer grading. The proof of concept registers only the internal knowledge tool while
+preserving the adapter boundary for future MCP, web, or product-API tools. See the
+[R5 verification guide](docs/implementation/retrieval-r5-agentic-graph-verification.md) and the
+[R4 verification guide](docs/implementation/retrieval-r4-runpod-verification.md). Neural
+reranking and production gateway virtual keys/persistence remain later deployment work.

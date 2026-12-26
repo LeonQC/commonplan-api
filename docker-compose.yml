@@ -112,18 +112,14 @@ services:
       timeout: 5s
       retries: 10
 
-  backend:
+  bff:
     build:
       context: ./backend
-      target: api
+      target: bff
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://zhitong:zhitong@db:5432/zhitong}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
-      AUTH_ISSUER: ${AUTH_ISSUER:-http://localhost:8001}
-      AUTH_AUDIENCE: ${AUTH_AUDIENCE:-zhitong-api}
       AUTH_CLIENT_ID: ${AUTH_CLIENT_ID:-zhitong-web}
-      AUTH_JWKS_URL: http://auth-service:8001/.well-known/jwks.json
       AUTH_INTERNAL_URL: http://auth-service:8001
       AUTH_PUBLIC_URL: ${AUTH_PUBLIC_URL:-http://localhost:8001}
       AUTH_INTERNAL_CLIENT_SECRET: ${AUTH_INTERNAL_CLIENT_SECRET:-local-dev-bff-client-change-me}
@@ -131,8 +127,38 @@ services:
       REFRESH_TOKEN_MAX_AGE_SECONDS: ${REFRESH_TOKEN_MAX_AGE_SECONDS:-2592000}
       BFF_TOKEN_ENCRYPTION_SECRET: ${BFF_TOKEN_ENCRYPTION_SECRET:-local-dev-refresh-vault-change-me}
       BFF_SESSION_COOKIE_NAME: ${BFF_SESSION_COOKIE_NAME:-zhitong_web_session}
+      BFF_SESSION_IDLE_SECONDS: ${BFF_SESSION_IDLE_SECONDS:-604800}
+      BFF_SESSION_ABSOLUTE_SECONDS: ${BFF_SESSION_ABSOLUTE_SECONDS:-2592000}
       COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
       COOKIE_SAME_SITE: ${AUTH_COOKIE_SAME_SITE:-lax}
+      OBJECT_STORAGE_DRIVER: ${OBJECT_STORAGE_DRIVER:-local}
+      BUSINESS_API_URL: http://backend:8000
+    command: ["uvicorn", "app.bff:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      target: api
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://zhitong:zhitong@db:5432/zhitong}
+      AUTH_ISSUER: ${AUTH_ISSUER:-http://localhost:8001}
+      AUTH_AUDIENCE: ${AUTH_AUDIENCE:-zhitong-api}
+      AUTH_CLIENT_ID: ${AUTH_CLIENT_ID:-zhitong-web}
+      AUTH_JWKS_URL: http://auth-service:8001/.well-known/jwks.json
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      RETRIEVAL_SERVICE_URL: http://ai-rag:8002
+      RETRIEVAL_ENABLED: ${RETRIEVAL_ENABLED:-true}
+      RETRIEVAL_SERVICE_SECRET: ${RETRIEVAL_SERVICE_SECRET:-local-only-retrieval-change-me}
       SESSION_MAX_AGE_SECONDS: ${SESSION_MAX_AGE_SECONDS:-604800}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITHUB_ALLOWED_OWNER_ID: ${GITHUB_ALLOWED_OWNER_ID:-}
@@ -151,6 +177,33 @@ services:
       OBJECT_STORAGE_SECRET_KEY: ${OBJECT_STORAGE_SECRET_KEY:-commonplan-local-secret}
       ATTACHMENT_UPLOAD_MAX_BYTES: ${ATTACHMENT_UPLOAD_MAX_BYTES:-26214400}
       ATTACHMENT_URL_TTL_SECONDS: ${ATTACHMENT_URL_TTL_SECONDS:-900}
+      KNOWLEDGE_INDEX_QUIET_SECONDS: ${KNOWLEDGE_INDEX_QUIET_SECONDS:-10}
+      KNOWLEDGE_INDEX_MAX_WAIT_SECONDS: ${KNOWLEDGE_INDEX_MAX_WAIT_SECONDS:-60}
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    volumes:
+      - attachment_data:/var/lib/commonplan/attachments
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+      auth-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ai-rag:
+    build:
+      context: ./backend
+      target: rag
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://zhitong:zhitong@db:5432/zhitong}
+      AUTH_ISSUER: ${AUTH_ISSUER:-http://localhost:8001}
+      AUTH_AUDIENCE: ${AUTH_AUDIENCE:-zhitong-api}
+      AUTH_CLIENT_ID: ${AUTH_CLIENT_ID:-zhitong-web}
+      AUTH_JWKS_URL: http://auth-service:8001/.well-known/jwks.json
+      RETRIEVAL_SERVICE_SECRET: ${RETRIEVAL_SERVICE_SECRET:-local-only-retrieval-change-me}
       INGESTION_EMBEDDING_PROVIDER: ${INGESTION_EMBEDDING_PROVIDER:-model_gateway}
       INGESTION_EMBEDDING_MODEL: ${INGESTION_EMBEDDING_MODEL:-Qwen/Qwen3-Embedding-0.6B}
       INGESTION_EMBEDDING_MODEL_REVISION: ${INGESTION_EMBEDDING_MODEL_REVISION:-97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3}
@@ -158,14 +211,15 @@ services:
       MODEL_GATEWAY_BASE_URL: ${MODEL_GATEWAY_BASE_URL:-http://model-gateway:4000/v1}
       MODEL_GATEWAY_API_KEY: ${MODEL_GATEWAY_API_KEY:-sk-local-commonplan-change-me}
       MODEL_GATEWAY_EMBEDDING_ALIAS: ${MODEL_GATEWAY_EMBEDDING_ALIAS:-commonplan-embedding-v1}
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
-    ports:
-      - "8000:8000"
-    volumes:
-      - ./backend/app:/app/app
-      - ./backend/alembic:/app/alembic
-      - ./backend/alembic.ini:/app/alembic.ini
-      - attachment_data:/var/lib/commonplan/attachments
+      MODEL_GATEWAY_GENERATION_ALIAS: ${MODEL_GATEWAY_GENERATION_ALIAS:-commonplan-generation-v1}
+      RAG_ANSWER_PROVIDER: ${RAG_ANSWER_PROVIDER:-extractive}
+      RAG_ANSWER_STRATEGY: ${RAG_ANSWER_STRATEGY:-single_pass}
+      RAG_GENERATION_TIMEOUT_SECONDS: ${RAG_GENERATION_TIMEOUT_SECONDS:-390}
+      RAG_MAX_CITATIONS: ${RAG_MAX_CITATIONS:-6}
+      RAG_MAX_CLAIMS: ${RAG_MAX_CLAIMS:-5}
+      RAG_MAX_QUERY_REWRITES: ${RAG_MAX_QUERY_REWRITES:-1}
+      RAG_MAX_ANSWER_RETRIES: ${RAG_MAX_ANSWER_RETRIES:-1}
+    command: ["uvicorn", "app.ai_rag:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log"]
     depends_on:
       backend-migrate:
         condition: service_completed_successfully
@@ -173,6 +227,11 @@ services:
         condition: service_healthy
       model-gateway:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   ingestion-worker:
     build:
@@ -189,6 +248,10 @@ services:
       OBJECT_STORAGE_SECRET_KEY: ${OBJECT_STORAGE_SECRET_KEY:-commonplan-local-secret}
       INGESTION_WORKER_ID: ${INGESTION_WORKER_ID:-ingestion-worker-1}
       INGESTION_MAX_ATTEMPTS: ${INGESTION_MAX_ATTEMPTS:-5}
+      KNOWLEDGE_INDEX_QUIET_SECONDS: ${KNOWLEDGE_INDEX_QUIET_SECONDS:-10}
+      KNOWLEDGE_INDEX_MAX_WAIT_SECONDS: ${KNOWLEDGE_INDEX_MAX_WAIT_SECONDS:-60}
+      KNOWLEDGE_INDEX_POLL_SECONDS: ${KNOWLEDGE_INDEX_POLL_SECONDS:-5}
+      KNOWLEDGE_INDEX_LEASE_SECONDS: ${KNOWLEDGE_INDEX_LEASE_SECONDS:-1800}
       EVENT_BUS_BOOTSTRAP_SERVERS: ${EVENT_BUS_BOOTSTRAP_SERVERS:-redpanda:9092}
       EVENT_BUS_TOPIC: ${EVENT_BUS_TOPIC:-commonplan.knowledge.v1}
       EVENT_BUS_DLQ_TOPIC: ${EVENT_BUS_DLQ_TOPIC:-commonplan.knowledge.dlq.v1}
@@ -216,7 +279,6 @@ services:
     command: ["python", "-m", "app.ingestion.worker"]
     restart: unless-stopped
     volumes:
-      - ./backend/app:/app/app
       - attachment_data:/var/lib/commonplan/attachments
       - docling_cache:/root/.cache
     depends_on:
@@ -307,10 +369,13 @@ services:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-local-commonplan-change-me}
       TEI_OPENAI_BASE_URL: http://embedding-service/v1
       TEI_API_KEY: ${TEI_API_KEY:-not-required-local}
+      RUNPOD_OPENAI_BASE_URL: ${RUNPOD_OPENAI_BASE_URL:-}
+      RUNPOD_API_KEY: ${RUNPOD_API_KEY:-}
+      RUNPOD_SERVED_MODEL_NAME: ${RUNPOD_SERVED_MODEL_NAME:-commonplan-qwen}
     ports:
       - "127.0.0.1:4000:4000"
     volumes:
-      - ./deploy/litellm/config.yaml:/app/config.yaml:ro
+      - ${MODEL_GATEWAY_CONFIG_PATH:-./deploy/litellm/config.yaml}:/app/config.yaml:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=5)"]
       interval: 10s
