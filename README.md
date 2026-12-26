@@ -14,6 +14,12 @@ The browser receives only an opaque HttpOnly BFF cookie. The BFF holds encrypted
 tokens. Business API verifies the access JWT before product logic; AI/RAG verifies both service
 identity and the user JWT and rechecks retrieval scope. Keep the original .env for existing stacks.
 
+The BFF enforces a seven-day idle timeout and a 30-day absolute lifetime from the initial login
+(`BFF_SESSION_IDLE_SECONDS` and `BFF_SESSION_ABSOLUTE_SECONDS`). Authenticated business calls and
+successful refreshes update activity. Refresh rotates the cookie and tokens but never resets the
+original login time. The browser's cookie lifetime is capped at the remaining absolute lifetime.
+These limits apply to existing sessions using their stored timestamps, not Redis application sessions.
+
 ## Local development
 
 ```bash

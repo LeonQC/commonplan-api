@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     auth_internal_client_secret: str = "local-dev-bff-client-change-me"
     auth_access_token_max_age_seconds: int = 15 * 60
     refresh_token_max_age_seconds: int = 60 * 60 * 24 * 30
+    bff_session_idle_seconds: int = 7 * 86400
+    bff_session_absolute_seconds: int = 30 * 86400
     bff_token_encryption_secret: str = "local-dev-refresh-vault-change-me"
     bff_session_cookie_name: str = "zhitong_web_session"
     cookie_secure: bool = False
@@ -90,6 +92,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_cookie_settings(self) -> "Settings":
+        if not 0 < self.bff_session_idle_seconds <= self.bff_session_absolute_seconds:
+            raise ValueError("BFF session idle limit must be positive and no greater than the absolute limit")
         if self.cookie_same_site == "none" and not self.cookie_secure:
             raise ValueError("SameSite=None cookies require COOKIE_SECURE=true")
         if self.ingestion_embedding_dimensions < 1:

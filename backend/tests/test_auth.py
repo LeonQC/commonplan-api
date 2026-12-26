@@ -168,6 +168,92 @@ def test_bff_uses_and_rotates_server_side_refresh_token():
     assert new_session != old_session
 
 
+@pytest.fixture
+def session_clock(monkeypatch):
+    from app.services import browser_auth_session_service as sessions
+
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    current = start
+
+    def advance(days, seconds=0):
+        nonlocal current
+        current = start + timedelta(days=days, seconds=seconds)
+
+    monkeypatch.setattr(sessions, "_now", lambda: current)
+    monkeypatch.setattr(settings, "bff_session_idle_seconds", 7 * 86400)
+    monkeypatch.setattr(settings, "bff_session_absolute_seconds", 30 * 86400)
+    monkeypatch.setattr(settings, "refresh_token_max_age_seconds", 30 * 86400)
+    response = browser.post("/auth/login", json={"email": "ada@example.com", "password": "password"})
+    assert response.status_code == 200
+    assert "Max-Age=2592000" in response.headers["set-cookie"]
+    return advance
+
+
+@pytest.mark.parametrize("path", ["/users/me", "/auth/refresh"])
+def test_idle_deadline_rejects_access_and_refresh(path, session_clock):
+    session_clock(7)
+    response = browser.request("POST" if path.startswith("/auth") else "GET", path)
+    assert response.status_code == 401
+    assert not fake_auth_client.refresh_values
+    with TestingSession() as db:
+        assert db.scalar(select(BrowserAuthSession)).revoked_at is not None
+
+
+def test_activity_extends_only_idle_window(monkeypatch, session_clock):
+    from app import bff as gateway
+    from fastapi import Response
+
+    async def forward(*args):
+        return Response(status_code=204)
+
+    monkeypatch.setattr(gateway, "forward", forward)
+    session_clock(7, -1)
+    assert browser.get("/users/me").status_code == 204
+    session_clock(13)
+    assert browser.post("/auth/refresh").status_code == 200
+    session_clock(20)
+    assert browser.get("/users/me").status_code == 401
+
+
+@pytest.mark.parametrize("path", ["/users/me", "/auth/refresh"])
+def test_rotation_never_extends_absolute_deadline(path, session_clock):
+    for day in (6, 12, 18, 24, 29):
+        session_clock(day)
+        response = browser.post("/auth/refresh")
+        assert response.status_code == 200
+        assert f"Max-Age={(30 - day) * 86400}" in response.headers["set-cookie"]
+    session_clock(30)
+    assert browser.request("POST" if path.startswith("/auth") else "GET", path).status_code == 401
+    assert len(fake_auth_client.refresh_values) == 5
+
+
+def test_legacy_rolling_expiry_cannot_override_original_login(session_clock):
+    with TestingSession() as db:
+        record = db.scalar(select(BrowserAuthSession))
+        record.updated_at = record.created_at + timedelta(days=29)
+        record.expires_at = record.created_at + timedelta(days=59)
+        db.commit()
+    session_clock(30)
+    assert browser.post("/auth/refresh").status_code == 401
+    assert not fake_auth_client.refresh_values
+
+
+def test_refresh_crossing_absolute_deadline_does_not_issue_cookie(monkeypatch, session_clock):
+    for day in (6, 12, 18, 24, 29):
+        session_clock(day)
+        assert browser.post("/auth/refresh").status_code == 200
+    session_clock(30, -1)
+    refresh = fake_auth_client.refresh
+
+    async def delayed_refresh(token):
+        session_clock(30)
+        return await refresh(token)
+
+    monkeypatch.setattr(fake_auth_client, "refresh", delayed_refresh)
+    assert browser.post("/auth/refresh").status_code == 401
+    assert browser.cookies.get(settings.bff_session_cookie_name) is None
+
+
 def test_bff_rejects_cross_site_auth_requests_and_clears_invalid_session():
     rejected = browser.post(
         "/auth/login",
