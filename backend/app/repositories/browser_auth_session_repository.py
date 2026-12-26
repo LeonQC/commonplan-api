@@ -9,8 +9,6 @@ from app.browser_session import BrowserAuthSession
 
 
 class BrowserAuthSessionRepository(Protocol):
-    def get(self, session_hash: str) -> BrowserAuthSession | None: ...
-
     def add(self, session: BrowserAuthSession) -> None: ...
 
     def get_for_update(self, session_hash: str) -> BrowserAuthSession | None: ...
@@ -19,9 +17,6 @@ class BrowserAuthSessionRepository(Protocol):
 
 
 class SqlAlchemyBrowserAuthSessionRepository:
-    def get(self, session_hash: str) -> BrowserAuthSession | None:
-        return self.db.get(BrowserAuthSession, session_hash)
-
     def __init__(self, db: Session):
         self.db = db
 

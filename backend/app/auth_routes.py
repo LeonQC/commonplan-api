@@ -13,6 +13,7 @@ from app.services.auth_service_client import (
 from app.services.browser_auth_session_service import (
     BrowserAuthSessionServiceDep,
     InvalidBrowserSession,
+    SessionCookie,
 )
 
 
@@ -29,13 +30,13 @@ router = APIRouter(
 )
 
 
-def set_session_cookie(response: Response, session_id: str) -> None:
+def set_session_cookie(response: Response, session: SessionCookie) -> None:
     # Retire the old refresh-only cookie before issuing the root-scoped session.
     response.delete_cookie(settings.bff_session_cookie_name, path="/auth", httponly=True, secure=settings.cookie_secure)
     response.set_cookie(
         settings.bff_session_cookie_name,
-        session_id,
-        max_age=settings.refresh_token_max_age_seconds,
+        session.value,
+        max_age=session.max_age,
         httponly=True,
         secure=settings.cookie_secure,
         samesite=settings.cookie_same_site,
@@ -99,11 +100,11 @@ async def google_complete(
         token = await auth_client.exchange(code)
     except AuthServiceError:
         return RedirectResponse(frontend_url_with_error("oauth_failed"), status_code=302)
-    session_id = sessions.create(
+    session = sessions.create(
         auth_subject=token.user.id, refresh_token=token.refresh_token, access_token=token.access_token
     )
     response = RedirectResponse(settings.frontend_url, status_code=302)
-    set_session_cookie(response, session_id)
+    set_session_cookie(response, session)
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
@@ -119,10 +120,10 @@ async def register(
         token = await auth_client.register(payload)
     except AuthServiceError as exc:
         raise_auth_error(exc)
-    session_id = sessions.create(
+    session = sessions.create(
         auth_subject=token.user.id, refresh_token=token.refresh_token, access_token=token.access_token
     )
-    set_session_cookie(response, session_id)
+    set_session_cookie(response, session)
     return public_token_response(token)
 
 
@@ -137,10 +138,10 @@ async def login(
         token = await auth_client.login(payload)
     except AuthServiceError as exc:
         raise_auth_error(exc)
-    session_id = sessions.create(
+    session = sessions.create(
         auth_subject=token.user.id, refresh_token=token.refresh_token, access_token=token.access_token
     )
-    set_session_cookie(response, session_id)
+    set_session_cookie(response, session)
     return public_token_response(token)
 
 
@@ -162,10 +163,13 @@ async def refresh(
             sessions.revoke(record)
             return cleared_error_response(exc.status_code, exc.detail)
         raise_auth_error(exc)
-    new_session_id = sessions.rotate(
-        record, refresh_token=token.refresh_token, auth_subject=token.user.id, access_token=token.access_token
-    )
-    set_session_cookie(response, new_session_id)
+    try:
+        new_session = sessions.rotate(
+            record, refresh_token=token.refresh_token, auth_subject=token.user.id, access_token=token.access_token
+        )
+    except InvalidBrowserSession:
+        return cleared_error_response(401, "Invalid or expired browser session")
+    set_session_cookie(response, new_session)
     return public_token_response(token)
 
 
