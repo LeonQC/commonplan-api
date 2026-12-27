@@ -34,8 +34,13 @@ thread initially; an eleventh scheduler deployable is an optional future extract
 | 6 | AI/RAG Service | ECS service | AnswerGraph/Planner, RetrievalGraph, tool registry, ACL-filtered retrieval, citations and NDJSON | Independent `app.ai_rag:app`; routes enabled with ingestion |
 | 7 | Model Gateway | ECS service | LiteLLM model aliases, credentials, routing, budgets/telemetry; no corpus access | Independent today; RAG stage |
 | 8 | MCP Tool Gateway | Separate ECS service | Tool discovery, credential/scope enforcement, allowlists, audit | Empty optional gateway already deployable; enable only when reviewed tools exist |
-| 9 | Embedding Runtime | Existing external HTTPS TEI endpoint for staging | Pinned Qwen3-Embedding-0.6B, 1024-dimensional profile | Local TEI exists; cloud capacity/location must be benchmarked; RAG stage |
-| 10 | Generation Runtime | Runpod Serverless | Qwen/vLLM generation inference, separately scalable, scale-to-zero configuration | External endpoint/configuration required; RAG stage |
+| 9 | Embedding Runtime | Independent external HTTPS TEI endpoint for staging | Pinned Qwen3-Embedding-0.6B, 1024-dimensional profile | Required for ingestion and query embeddings when indexing is enabled |
+| 10 | Generation Runtime | Separate Runpod Serverless endpoint | Qwen3-14B-AWQ generation inference, independently scalable | Optional extension, not enabled in KEY-22 |
+
+LiteLLM routes requests, but hosts neither model. The Worker uses only `commonplan-embedding-v1`.
+AI/RAG uses that same TEI endpoint for query vectors. The optional `commonplan-generation-v1`
+route targets Runpod, not TEI. The staging gateway only exposes embeddings and the RAG service
+uses extractive answers. These boundaries describe separate deployments, not geographic regions.
 
 No separate ECS service is needed per Issue, Team, Project, Summary, or other product module.
 The scheduler need not be a separate deployable until workload/isolation warrants it. If extracted,

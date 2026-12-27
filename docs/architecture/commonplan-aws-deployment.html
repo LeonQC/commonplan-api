@@ -20,10 +20,12 @@ footer{margin:16px 0}
 <section id="cp-net" aria-label="CommonPlan AWS 部署关系图">
   <h2>CommonPlan · AWS 服务调用关系</h2>
   <p class="hint">KEY-22 · 尚未部署　｜　图示为自建方案，默认关闭 Kafka、Debezium、索引与检索</p>
+  <p class="hint">模型分开部署：LiteLLM 只负责路由。向量由独立 TEI 服务计算；生成模型在 Runpod 独立运行，不与 TEI 共用实例。KEY-22 仅配置向量路由，不调用 Runpod。</p>
   <div class="legend" aria-label="连线图例">
     <span>实线 · HTTPS 请求 / 核心调用</span>
     <span class="dns">点线 · DNS 解析，不转发请求</span>
     <span class="optional">虚线 · 可选服务与索引调用</span>
+    <span class="future">点划线 · 生成扩展，未接入 KEY-22</span>
   </div>
   <section class="egress" aria-label="网络出站路径">
     <h3>网络路径 · 私网服务主动访问公网</h3>
@@ -35,7 +37,8 @@ footer{margin:16px 0}
     </div>
     <div class="examples">
       <span data-egress="login">Auth → Google · 经 NAT</span>
-      <span data-egress="query index">LiteLLM → 公网 TEI · 经 NAT</span>
+      <span data-egress="query index">LiteLLM → 公网 TEI（向量）· 经 NAT</span>
+      <span data-egress="generation">LiteLLM → Runpod（生成扩展）· 经 NAT</span>
       <span data-egress="file">API → S3 查元数据 / 删除 · 经 NAT</span>
       <span data-egress="file index">Worker → S3 · 经 NAT</span>
       <span data-egress="release">ECS → ECR / S3 / Secrets Manager / CloudWatch · 经 NAT</span>
@@ -47,7 +50,8 @@ footer{margin:16px 0}
   <div class="viz-controls" role="group" aria-label="高亮调用路径">
     <button type="button" class="btn" aria-pressed="true" data-route="all">全局</button>
     <button type="button" class="btn" aria-pressed="false" data-route="login">登录</button>
-    <button type="button" class="btn" aria-pressed="false" data-route="query">问答</button>
+    <button type="button" class="btn" aria-pressed="false" data-route="query">检索 / 抽取式问答</button>
+    <button type="button" class="btn" aria-pressed="false" data-route="generation">生成扩展</button>
     <button type="button" class="btn" aria-pressed="false" data-route="index">索引</button>
     <button type="button" class="btn" aria-pressed="false" data-route="file">附件</button>
     <button type="button" class="btn" aria-pressed="false" data-route="webhook">Webhook</button>
@@ -63,12 +67,16 @@ footer{margin:16px 0}
     <svg aria-hidden="true"><defs>
       <marker id="cp-main-end" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5 0 7Z" class="tip"/></marker>
       <marker id="cp-opt-end" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5 0 7Z" class="tip opt"/></marker>
+      <marker id="cp-future-end" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5 0 7Z" class="tip future"/></marker>
       <marker id="cp-dns-end" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5 0 7Z" class="tip dns"/></marker>
     </defs><g class="wires"></g></svg>
     <div class="items"></div>
   </div>
   <div class="compact" aria-label="调用关系"></div>
   <section class="support" aria-label="AWS 解析与部署依赖">
+    <h3>模型执行 · 两个独立的服务端点</h3>
+    <div><b>向量 · TEI</b><span>Worker 传文档分块，AI/RAG 传查询。LiteLLM 的 commonplan-embedding-v1 指向独立 HTTPS TEI，运行 Qwen3-Embedding-0.6B。KEY-22 开启索引时需要提供端点。</span></div>
+    <div><b>生成 · Runpod</b><span>仅 AI/RAG 的规划、改写和回答等模型调用使用 commonplan-generation-v1 → Runpod Serverless（Qwen3-14B-AWQ）。这是扩展方案，不在本次 staging 中启用。上传和索引不走这条线。</span></div>
     <h3>AWS · 域名、权限与任务启动</h3>
     <div><b>Route 53</b><span>已有公有托管区 · app 由 Amplify 绑定，api / auth 使用指向 ALB 的别名记录</span></div>
     <div><b>Cloud Map</b><span>私有 DNS · kafka.&lt;stack&gt;.internal:9092 · debezium.&lt;stack&gt;.internal:8083（仅初始化任务可访问）</span></div>
@@ -89,6 +97,10 @@ footer{margin:16px 0}
 #cp-net .legend span::before{content:"";width:25px;flex-shrink:0;border-top:2px solid var(--line)}
 #cp-net .legend .dns::before{border-top:3px dotted var(--dns)}
 #cp-net .legend .optional::before{border-top:2px dashed var(--alt)}
+#cp-net .legend .future::before{border:0;height:2px;background:repeating-linear-gradient(90deg,#bd702c 0 9px,transparent 9px 12px,#bd702c 12px 14px,transparent 14px 17px)}
+#cp-net .wire.future{stroke:#bd702c;stroke-dasharray:9 3 2 3;marker-end:url(#cp-future-end)}
+#cp-net .tip.future{fill:#bd702c}
+#cp-net .unit.future{border:1px dashed #bd702c;background:var(--background)}
 #cp-net .wire.dns{stroke:var(--dns);stroke-width:2;stroke-linecap:round;stroke-dasharray:1 5;marker-end:url(#cp-dns-end)}
 #cp-net .tip.dns{fill:var(--dns)}
 #cp-net .unit.dns{border:2px dotted var(--dns);background:var(--background)}
@@ -154,7 +166,8 @@ const units={
   registry:[22,284,147,60,'Amazon ECR','不可变镜像','infra'],
   logs:[22,635,147,55,'CloudWatch','服务日志','infra'],
   secrets:[22,708,147,55,'Secrets Manager','凭据 · IAM 任务角色','infra'],
-  tei:[809,564,143,62,'Qwen / TEI','公网 HTTPS · 可选','external'],
+  tei:[809,554,143,80,'TEI · 向量服务','Qwen3-Embedding-0.6B · 独立 HTTPS 端点','external'],
+  runpod:[809,675,143,80,'Runpod · 生成服务','Qwen3-14B-AWQ · KEY-22 未启用','future'],
   cdc:[232,666,171,60,'Debezium · Fargate','独立服务 · Outbox CDC','opt'],
   init:[232,766,171,56,'cdc-init · Fargate','一次性任务 · 注册 Connector','opt'],
   kafka:[565,666,171,60,'Kafka · Fargate','单节点 · 临时存储 · 9092','opt']
@@ -173,7 +186,7 @@ const flows=[
  ['bff','api','webhook','M317 376V426','转发签名',325,388,70],
  ['api','auth','login query file','M403 444H484V360H565','JWKS',493,367,66],
  ['rag','auth','query','M649 426V376','验签',657,390,57],
- ['api','rag','query','M403 467H565','检索 + 服务凭据',429,447,112,true],
+ ['api','rag','query generation','M403 467H565','检索 + 服务凭据',429,447,112,true],
  ['api','files','file','M232 457H169','经 NAT',169,433,63],
  ['browser','files','file','M292 50H12V457H22','直传 / 下载',16,385,105],
  ['worker','files','index file','M232 581H96V488','读附件 · 经 NAT',24,523,144,true],
@@ -183,8 +196,10 @@ const flows=[
  ['api','cache','login','M403 482H531V930H565','缓存',536,898,48],
  ['rag','db','query','M596 488V527H500V935H474','读向量',502,543,60,true],
  ['rag','gateway','query','M650 488V564','查询向量',654,508,80,true],
+ ['rag','gateway','generation','M597 488V564','生成请求',564,533,80,true],
  ['worker','gateway','index','M403 595H565','文档向量',421,572,86,true],
- ['gateway','tei','index query','M736 595H809','经 NAT',736,571,73,true],
+ ['gateway','tei','index query','M736 582H809','经 NAT',736,557,73,true],
+ ['gateway','runpod','generation','M736 611H789V715H809','经 NAT',790,645,78,true],
  ['worker','db','index','M385 626V650H425V907','写入索引',407,821,75,true],
  ['db','worker','index','M266 907V864H223V645H257V626','读任务',238,634,56,true],
  ['db','cdc','index','M321 907V858H411V713H403','WAL · 5432',296,843,98,true],
@@ -196,9 +211,10 @@ const flows=[
  ['api','logs','release','M232 475H197V662H169','经 NAT',117,611,72]
 ];
 const captions={
- all:'ALB 只转发到 BFF 和 Auth 的 OAuth 路径。Business API 与 AI/RAG 无公网入口。发布与日志连线见「发布」。',
+ all:'LiteLLM 分别路由到 TEI（向量）和 Runpod（生成扩展）。两者独立部署，KEY-22 不启用生成。ALB 只转发到 BFF 和 Auth 的 OAuth 路径。',
  login:'浏览器 → ALB → BFF → Auth。BFF 保存会话；API 用 Auth 的 JWKS 验签。',
- query:'开启索引后：BFF → Business API → AI/RAG。AI/RAG 读取 pgvector，向 LiteLLM 请求查询向量。',
+ query:'开启索引后：AI/RAG 经 LiteLLM 请求 TEI 计算查询向量，再检索 pgvector 并从证据中抽取回答。此路径不调用 Runpod。',
+ generation:'扩展方案，未在 KEY-22 启用：AI/RAG 经 LiteLLM 将规划、改写或生成请求发到独立的 Runpod 端点。这里仅高亮生成调用，检索仍使用 TEI。',
  index:'默认关闭。API 或 Worker 写 Outbox → Debezium 读取 WAL → Kafka → Worker 写 pgvector。cdc-init 只在初始化时注册 Connector，不参与日常消息处理。',
  file:'API 本地签名，浏览器直传 S3。API 查元数据或删除对象、Worker 读取附件时才经 NAT。',
  webhook:'GitHub → ALB → BFF → Business API。BFF 保留签名和原始请求体，由 Business API 验证。',
@@ -212,9 +228,9 @@ for(const [id,[x,y,w,h,name,sub,kind]] of Object.entries(units)){
 }
 const boundary=document.createElement('div');boundary.className='boundary';boundary.textContent='Kafka 与 Debezium 是两个独立的私网 Fargate 服务，默认关闭。Kafka 任务替换会丢失消息和进度。';compact.append(boundary);
 const links=flows.map(([from,to,route,d,label,x,y,w,optional])=>{
- const wire=document.createElementNS('http://www.w3.org/2000/svg','path');wire.setAttribute('d',d);wire.setAttribute('class','wire'+(to==='dns'?' dns':optional?' opt':''));wires.append(wire);
+ const wire=document.createElementNS('http://www.w3.org/2000/svg','path');wire.setAttribute('d',d);wire.setAttribute('class','wire'+(route==='generation'?' future':to==='dns'?' dns':optional?' opt':''));wires.append(wire);
  const tag=document.createElement('div');tag.className='tag';place(tag,x,y,w,20);const span=document.createElement('span');span.textContent=label;tag.append(span);items.append(tag);
- const line=document.createElement('p');const title=document.createElement('b');title.textContent=units[from][4]+' → '+units[to][4];const body=document.createElement('span');body.textContent=' · '+label+(to==='dns'?'：'+units.dns[5]:optional?'（索引模式）':'');line.append(title,body);compact.append(line);
+ const line=document.createElement('p');const title=document.createElement('b');title.textContent=units[from][4]+' → '+units[to][4];const body=document.createElement('span');body.textContent=' · '+label+(route==='generation'?'（扩展，未启用）':to==='dns'?'：'+units.dns[5]:optional?'（可选）':'');line.append(title,body);compact.append(line);
  return {from,to,route,wire,tag,line};
 });
 function select(mode){
@@ -226,7 +242,7 @@ function select(mode){
    link.wire.classList.toggle('off',!on);link.tag.classList.toggle('off',!on);link.line.hidden=!on;
    if(on){active.add(link.from);active.add(link.to)}
  }
- if(['login','index','query','release','file'].includes(mode))active.add('nat');
+ if(['login','index','query','generation','release','file'].includes(mode))active.add('nat');
  for(const [id,el] of Object.entries(nodes))el.classList.toggle('muted-node',mode!=='all'&&!active.has(id));
  for(const btn of root.querySelectorAll('button[data-route]'))btn.setAttribute('aria-pressed',String(btn.dataset.route===mode));
 }
