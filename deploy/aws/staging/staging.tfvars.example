@@ -1,0 +1,15 @@
+account_id      = "123456789012"
+region          = "us-east-1"
+name            = "commonplan-key22"
+domain          = "staging.example.com"
+zone_id         = "Z000EXAMPLE"
+certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+ingress_cidrs   = ["203.0.113.10/32"]
+
+# Optional disposable broker, independent of the ingestion profile:
+# kafka_mode = "fargate"
+# enable_ingestion = true
+# debezium_mode = "fargate"
+# For an external connector instead, omit debezium_mode and supply its SG:
+# kafka_cdc_security_group_id = "sg-0123456789abcdef0"
+# tei_openai_url = "https://tei.example.com/v1"
