@@ -99,16 +99,50 @@ locals {
     api  = "api.${var.domain}"
     auth = "auth.${var.domain}"
   }
-  origins      = { for name, host in local.hostnames : name => "https://${host}" }
-  public_ports = { bff = 8000, auth = 8001 }
+  origins       = { for name, host in local.hostnames : name => "https://${host}" }
+  public_ports  = { bff = 8000, auth = 8001 }
+  fargate_kafka = var.kafka_mode == "fargate"
+  fargate_cdc   = var.debezium_mode == "fargate"
   ports = merge(local.public_ports, { api = 8000, rag = 8002 },
-  var.enable_ingestion ? { ingestion = 0, gateway = 4000 } : {})
+    var.enable_ingestion ? { ingestion = 0, gateway = 4000 } : {},
+    local.fargate_cdc ? { debezium = 8083 } : {},
+  local.fargate_kafka ? { kafka = 9092 } : {})
+}
+
+variable "debezium_mode" {
+  description = "Use external CDC or opt into an independent private Fargate Connect service with Fargate Kafka."
+  type        = string
+  default     = "external"
+  validation {
+    condition     = contains(["external", "fargate"], var.debezium_mode)
+    error_message = "Choose external or fargate for Debezium."
+  }
 }
 
 variable "enable_ingestion" {
-  description = "Only with an existing private Kafka broker, configured CDC and a reachable pinned TEI endpoint."
+  description = "Requires configured CDC, a private Kafka broker and a reachable pinned TEI endpoint."
   type        = bool
   default     = false
+}
+
+variable "kafka_mode" {
+  description = "external uses an existing TLS broker. fargate opts into disposable, private, single-node Kafka."
+  type        = string
+  default     = "external"
+  validation {
+    condition     = contains(["external", "fargate"], var.kafka_mode)
+    error_message = "Choose external or fargate."
+  }
+}
+
+variable "kafka_cdc_security_group_id" {
+  description = "Existing dedicated Debezium client security group in the staging VPC. Never a public CIDR."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.kafka_cdc_security_group_id == null || can(regex("^sg-([0-9a-f]{8}|[0-9a-f]{17})$", var.kafka_cdc_security_group_id))
+    error_message = "Use a security group ID, not an IP range."
+  }
 }
 
 variable "kafka_bootstrap" {
@@ -124,8 +158,16 @@ variable "tei_openai_url" {
 resource "terraform_data" "guardrails" {
   lifecycle {
     precondition {
-      condition     = !var.enable_ingestion || (var.kafka_bootstrap != "" && startswith(var.tei_openai_url, "https://"))
-      error_message = "Provide a private TLS Kafka bootstrap address and a trusted HTTPS TEI endpoint."
+      condition     = !var.enable_ingestion || (startswith(var.tei_openai_url, "https://") && (local.fargate_kafka ? local.fargate_cdc || var.kafka_cdc_security_group_id != null : var.kafka_bootstrap != ""))
+      error_message = "Ingestion needs HTTPS TEI and either an external TLS broker or Fargate Kafka with a CDC producer."
+    }
+    precondition {
+      condition     = !local.fargate_cdc || (local.fargate_kafka && var.enable_ingestion && var.kafka_cdc_security_group_id == null)
+      error_message = "Fargate Debezium requires ingestion and Fargate Kafka, without an external CDC security group."
+    }
+    precondition {
+      condition     = local.fargate_kafka ? var.kafka_bootstrap == "" : var.kafka_cdc_security_group_id == null
+      error_message = "Do not combine external broker settings with Fargate Kafka settings."
     }
     precondition {
       condition     = !var.start_services || var.images != null

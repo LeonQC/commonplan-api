@@ -18,7 +18,9 @@ service identity, scaling and rollback.
 
 The target has ten application/model deployables. KEY-22 ships release scripts for **seven**:
 Amplify Web and six ECS services (four core, two optional). See [per-service commands and rollback](aws-staging.md#4-rehearse-a-rollout-and-rollback).
-MCP, TEI and Runpod are outside this stack. Kafka and Debezium are separately managed dependencies.
+MCP, TEI and Runpod are outside this stack. Optional infrastructure adds two independent private
+ECS services (Kafka and Debezium) and one setup task, outside the six application image releases.
+See [the private CDC profile](aws-staging.md#optional-private-kafka-and-debezium).
 The worker's scheduler remains a lightweight
 thread initially; an eleventh scheduler deployable is an optional future extraction.
 
@@ -77,8 +79,8 @@ Private RDS, Valkey and private broker connections do not use NAT.
 | RDS PostgreSQL + pgvector | Private data subnets. Separate logical Auth, Business and (after extraction) BFF vault ownership/roles; physical consolidation is acceptable for staging. Ingestion writes only the corpus/index job/outbox permissions it needs; AI/RAG reads corpus through repositories with workspace/team ACL, not unrestricted product DB access. |
 | ElastiCache Valkey | Private; BFF/session cache and optional bounded AI caches, isolated keyspace/credentials; durable session state in PostgreSQL. |
 | Private S3 | Original attachments, signed URLs and parse artifacts as applicable; separate service IAM roles. |
-| Debezium CDC | Separate connector runtime (ECS or managed compatible connector), captures committed outbox inserts from PostgreSQL logical WAL; restrict replication credentials and monitor slot lag. |
-| Kafka-compatible broker | Local Redpanda contract retained; evaluate managed Kafka vs temporary broker later. SQS is a future transport adapter, **not** silently substituted for Kafka/Debezium here. |
+| Debezium CDC | Optional private ECS Fargate service, one Connect worker, independent of Kafka and ingestion. The one-shot `cdc-init` task registers only the outbox connector. A dedicated RDS replication login and CloudWatch slot lag alarm are provisioned in this profile. |
+| Kafka-compatible broker | Local Redpanda contract retained. Optional single-node Fargate Kafka uses disposable storage and private 9092. External TLS Kafka remains supported. SQS is a future adapter, not a substitute here. |
 | ECR / Secrets Manager / CloudWatch | Private images, service-specific secrets/task roles, logs/metrics/traces. No browser secrets. |
 
 Structured updates atomically write product state and `knowledge_index_jobs`; the scheduler coalesces
@@ -108,7 +110,7 @@ not access the product database. Stream answer progress and citations back throu
 3. **Verify split core:** run the vault and read-only corpus grants after migration. Validate closed direct Business API routes, token checks,
    streaming passthrough, OAuth success/cancel and unauthorized denial. Each service has a separate
    task definition, IAM task role, health check, immutable image digest and log stream.
-4. **RAG extension:** enable worker and Model Gateway, configure external Debezium/broker and
+4. **RAG extension:** enable worker and Model Gateway, select private Fargate Kafka and Debezium or configure external CDC/broker, and
    embedding runtime. The staging image supports extraction only; Runpod generation remains separate.
    Validate one structured update and one file end-to-end, then ACL-filtered Retrieval Lab and all
    AnswerGraph branches. Keep MCP disabled until an approved tool is available. SQS follow-up is
@@ -122,7 +124,7 @@ not access the product database. Stream answer progress and citations back throu
    costs; do not keep full RAG services running for a core rehearsal.
 
 The `deploy/aws/` configuration includes Amplify, four core services and an optional ingestion
-profile. It does not provision external Kafka, Debezium, TEI, Runpod or MCP. Cloud smoke testing
+profile. It does not provision external Kafka, external Debezium, TEI, Runpod or MCP. Cloud smoke testing
 remains outstanding. Local Compose uses the same application entrypoints but shares a development
 PostgreSQL credential by default; AWS grants BFF and RAG separate table-level permissions.
 

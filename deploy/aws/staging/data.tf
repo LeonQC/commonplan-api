@@ -3,10 +3,40 @@ resource "aws_db_subnet_group" "staging" {
   subnet_ids = aws_subnet.private[*].id
 }
 
+resource "aws_db_parameter_group" "cdc" {
+  count       = local.fargate_cdc ? 1 : 0
+  name_prefix = "${var.name}-cdc-"
+  family      = "postgres16"
+  parameter {
+    name         = "rds.logical_replication"
+    value        = "1"
+    apply_method = "pending-reboot"
+  }
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "wal" {
+  count               = local.fargate_cdc ? 1 : 0
+  alarm_name          = "${var.name}-retained-wal"
+  alarm_description   = "Check the commonplan_outbox replication slot and Debezium task. No notification target is configured."
+  namespace           = "AWS/RDS"
+  metric_name         = "OldestReplicationSlotLag"
+  dimensions          = { DBInstanceIdentifier = aws_db_instance.staging.identifier }
+  statistic           = "Maximum"
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 1073741824
+  period              = 60
+  evaluation_periods  = 3
+  treat_missing_data  = "missing"
+}
+
 resource "aws_db_instance" "staging" {
   identifier                  = var.name
   engine                      = "postgres"
   engine_version              = "16"
+  parameter_group_name        = local.fargate_cdc ? aws_db_parameter_group.cdc[0].name : "default.postgres16"
   instance_class              = "db.t4g.medium"
   allocated_storage           = 50
   storage_type                = "gp3"
@@ -79,7 +109,7 @@ resource "aws_s3_bucket_cors_configuration" "attachments" {
 }
 
 resource "aws_secretsmanager_secret" "app" {
-  for_each                = toset(["api", "auth", "bff", "rag"])
+  for_each                = toset(concat(["api", "auth", "bff", "rag"], local.fargate_cdc ? ["debezium"] : []))
   name_prefix             = "${var.name}/${each.key}-"
   recovery_window_in_days = 0
   depends_on              = [terraform_data.guardrails]

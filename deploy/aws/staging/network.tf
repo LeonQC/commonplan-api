@@ -71,7 +71,7 @@ resource "aws_security_group" "alb" {
 }
 
 resource "aws_security_group" "service" {
-  for_each    = local.ports
+  for_each    = merge(local.ports, local.fargate_cdc ? { cdc-init = 0 } : {})
   name_prefix = "${var.name}-${each.key}-"
   vpc_id      = aws_vpc.staging.id
 }
@@ -118,6 +118,11 @@ resource "aws_vpc_security_group_ingress_rule" "internal" {
     }, var.enable_ingestion ? {
     rag_gateway    = ["rag", "gateway"]
     worker_gateway = ["ingestion", "gateway"]
+    } : {}, local.fargate_kafka && var.enable_ingestion ? {
+    worker_kafka = ["ingestion", "kafka"]
+    } : {}, local.fargate_cdc ? {
+    cdc_kafka = ["debezium", "kafka"]
+    cdc_admin = ["cdc-init", "debezium"]
   } : {})
   security_group_id            = aws_security_group.service[each.value[1]].id
   referenced_security_group_id = aws_security_group.service[each.value[0]].id
@@ -126,15 +131,46 @@ resource "aws_vpc_security_group_ingress_rule" "internal" {
   ip_protocol                  = "tcp"
 }
 
+resource "aws_vpc_security_group_ingress_rule" "kafka_cdc" {
+  count                        = local.fargate_kafka && var.kafka_cdc_security_group_id != null ? 1 : 0
+  security_group_id            = aws_security_group.service["kafka"].id
+  referenced_security_group_id = var.kafka_cdc_security_group_id
+  from_port                    = 9092
+  to_port                      = 9092
+  ip_protocol                  = "tcp"
+}
+
 resource "aws_vpc_security_group_egress_rule" "tasks" {
-  for_each          = local.ports
+  for_each          = { for name, port in local.ports : name => port if name != "debezium" }
   security_group_id = aws_security_group.service[each.key].id
   cidr_ipv4         = "0.0.0.0/0"
   ip_protocol       = "-1"
 }
 
+resource "aws_vpc_security_group_egress_rule" "cdc_https" {
+  for_each          = local.fargate_cdc ? toset(["debezium", "cdc-init"]) : toset([])
+  security_group_id = aws_security_group.service[each.key].id
+  cidr_ipv4         = "0.0.0.0/0"
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+}
+
+resource "aws_vpc_security_group_egress_rule" "cdc_private" {
+  for_each = local.fargate_cdc ? {
+    postgres = { source = "debezium", target = aws_security_group.data.id, port = 5432 }
+    kafka    = { source = "debezium", target = aws_security_group.service["kafka"].id, port = 9092 }
+    connect  = { source = "cdc-init", target = aws_security_group.service["debezium"].id, port = 8083 }
+  } : {}
+  security_group_id            = aws_security_group.service[each.value.source].id
+  referenced_security_group_id = each.value.target
+  from_port                    = each.value.port
+  to_port                      = each.value.port
+  ip_protocol                  = "tcp"
+}
+
 resource "aws_vpc_security_group_ingress_rule" "postgres" {
-  for_each                     = setsubtract(toset(keys(local.ports)), ["gateway"])
+  for_each                     = setsubtract(toset(keys(local.ports)), ["gateway", "kafka"])
   security_group_id            = aws_security_group.data.id
   referenced_security_group_id = aws_security_group.service[each.key].id
   from_port                    = 5432

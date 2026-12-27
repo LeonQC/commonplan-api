@@ -28,6 +28,16 @@ def main():
                 conn.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(sql.Identifier(database), sql.Identifier(owner)))
             conn.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(sql.Identifier(database)))
     with psycopg.connect(dbname="commonplan_api", **settings) as conn:
+        if "CDC_DATABASE_PASSWORD" in os.environ:
+            if conn.execute("SHOW wal_level").fetchone()[0] != "logical":
+                raise SystemExit("Enable rds.logical_replication and reboot RDS before initializing CDC.")
+            if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname='commonplan_cdc'").fetchone():
+                conn.execute(sql.SQL("CREATE ROLE commonplan_cdc LOGIN PASSWORD {}").format(
+                    sql.Literal(os.environ["CDC_DATABASE_PASSWORD"])
+                ))
+            conn.execute("GRANT rds_replication TO commonplan_cdc")
+            conn.execute("GRANT CONNECT ON DATABASE commonplan_api TO commonplan_cdc")
+            conn.execute("GRANT USAGE ON SCHEMA public TO commonplan_cdc")
         for role in ("bff", "rag"):
             user = f"commonplan_{role}"
             if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (user,)).fetchone():

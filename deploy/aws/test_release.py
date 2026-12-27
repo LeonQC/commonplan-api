@@ -1,5 +1,6 @@
 """Offline contract tests. Never invoke live Terraform or AWS."""
 import argparse
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,6 +8,66 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import release
+import stagingctl
+from staging import cdc_init
+
+
+class CdcTests(unittest.TestCase):
+    def test_registration_waits_for_a_running_task(self):
+        ready = {"connector": {"state": "RUNNING"}, "tasks": [{"state": "RUNNING"}]}
+        config = {"database.password": "${env:CDC_DATABASE_PASSWORD}"}
+        with patch.object(cdc_init, "request", side_effect=[
+            {}, {}, {**ready, "tasks": []}, ready
+        ]) as request, patch.object(cdc_init.time, "sleep"):
+            cdc_init.register("http://connect:8083", config)
+        self.assertEqual(request.call_count, 4)
+        url, payload = request.call_args_list[1].args
+        self.assertEqual(url, "http://connect:8083/connectors/commonplan-outbox/config")
+        self.assertEqual(json.loads(payload), config)
+
+    def test_failed_connector_task_is_not_healthy(self):
+        status = {"connector": {"state": "RUNNING"}, "tasks": [{"state": "FAILED"}]}
+        with patch.object(cdc_init, "request", side_effect=[{}, {}, status]):
+            with self.assertRaisesRegex(SystemExit, "failed"):
+                cdc_init.register("http://connect:8083", {})
+
+    def test_registration_retries_rebalance_then_times_out(self):
+        error = cdc_init.HTTPError("http://connect", 409, "rebalance", {}, None)
+        with patch.object(cdc_init, "request", side_effect=[{}, error, {}, error]), \
+             patch.object(cdc_init.time, "monotonic", side_effect=[0, 1, 2, 181]), \
+             patch.object(cdc_init.time, "sleep"):
+            with self.assertRaisesRegex(SystemExit, "Timed out"):
+                cdc_init.register("http://connect:8083", {})
+
+    def test_init_requires_both_services_and_uses_private_network(self):
+        config = {
+            "region": "test", "cluster": "cluster", "subnets": ["private"],
+            "services": {"kafka": "broker", "debezium": "connect"},
+            "tasks": {"cdc-init": "init:1"}, "groups": {"cdc-init": "sg-init"},
+        }
+        with patch.object(stagingctl, "aws") as aws:
+            with self.assertRaises(SystemExit):
+                stagingctl.setup({**config, "services": {}}, "cdc-init")
+            aws.assert_not_called()
+        result = {"tasks": [{"containers": [{"name": "cdc-init", "exitCode": 0}]}]}
+        with patch.object(stagingctl, "check_services") as check, \
+             patch.object(stagingctl, "aws", side_effect=[{"tasks": [{"taskArn": "init"}]}, None, result]) as aws:
+            stagingctl.setup(config, "cdc-init")
+            check.assert_called_once_with(config, ("kafka", "debezium"))
+            args = aws.call_args_list[0].args
+            network = json.loads(args[args.index("--network-configuration") + 1])["awsvpcConfiguration"]
+            self.assertEqual(network, {"subnets": ["private"], "securityGroups": ["sg-init"], "assignPublicIp": "DISABLED"})
+
+    def test_unhealthy_connect_blocks_registration(self):
+        config = {"region": "test", "cluster": "cluster", "services": {"debezium": "connect"},
+                  "tasks": {"debezium": "connect:1"}}
+        service = {"serviceName": "connect", "taskDefinition": "connect:1", "runningCount": 1,
+                   "desiredCount": 1, "deployments": [{"rolloutState": "COMPLETED"}]}
+        with patch.object(stagingctl, "aws", side_effect=[
+            {"services": [service]}, {"taskArns": ["connect"]}, {"tasks": [{"healthStatus": "UNHEALTHY"}]}
+        ]):
+            with self.assertRaisesRegex(SystemExit, "not healthy"):
+                stagingctl.check_services(config, ("debezium",))
 
 
 class ReleaseTests(unittest.TestCase):

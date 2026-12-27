@@ -46,6 +46,8 @@ def seed(config, google):
     retrieval = next((v["retrieval_secret"] for v in values.values() if "retrieval_secret" in v), secrets.token_hex(32))
     with tempfile.TemporaryDirectory(prefix="commonplan-staging-") as tmp:
         work = Path(tmp)
+        if "debezium" in ids and "debezium" not in values:
+            put_secret(region, ids["debezium"], {"database_password": secrets.token_hex(24)}, work)
         if "api" not in values:
             values["api"] = {
                 "database_password": secrets.token_hex(24),
@@ -98,10 +100,16 @@ def setup(config, mode):
     names = ("api-migrate", "auth-migrate", "grants")
     if mode == "initialize":
         names = ("bootstrap", *names)
+    if mode == "cdc-init":
+        if not {"debezium", "kafka"} <= config["services"].keys() or "cdc-init" not in config["tasks"]:
+            raise SystemExit("Enable the private Fargate Kafka and Debezium profile first.")
+        check_services(config, ("kafka", "debezium"))
+        names = ("cdc-init",)
     if any(name not in config["tasks"] for name in names):
         raise SystemExit("No setup task definitions. Apply with release.tfvars before running setup.")
     for name in names:
-        security_group = config["groups"]["auth" if name == "auth-migrate" else "api"]
+        group = {"auth-migrate": "auth", "cdc-init": "cdc-init"}.get(name, "api")
+        security_group = config["groups"][group]
         network = {"awsvpcConfiguration": {
             "subnets": config["subnets"], "securityGroups": [security_group], "assignPublicIp": "DISABLED",
         }}
@@ -122,20 +130,35 @@ def setup(config, mode):
         print(f"{name}: exit 0")
 
 
-def smoke(config):
+def check_services(config, names):
     region, cluster = config["region"], config["cluster"]
-    if set(config["services"]) not in ({"api", "auth", "bff", "rag"}, {"api", "auth", "bff", "rag", "ingestion", "gateway"}):
-        raise SystemExit("Apply the release and start services before smoke testing.")
-    details = aws(region, "ecs", "describe-services", "--cluster", cluster, "--services", *config["services"].values())
+    selected = {name: config["services"][name] for name in names}
+    details = aws(region, "ecs", "describe-services", "--cluster", cluster, "--services", *selected.values())
     services = {item["serviceName"]: item for item in details["services"]}
-    for name, service_name in config["services"].items():
+    for name, service_name in selected.items():
         service = services.get(service_name, {})
         deployments = service.get("deployments", [])
         if (service.get("taskDefinition") != config["tasks"][name] or service.get("runningCount") != 1
                 or service.get("desiredCount") != 1 or len(deployments) != 1
                 or deployments[0].get("rolloutState") != "COMPLETED"):
             raise SystemExit(f"{name}: expected revision is not fully running (including after automatic rollback).")
+        if name in ("kafka", "debezium"):
+            running = aws(region, "ecs", "list-tasks", "--cluster", cluster,
+                          "--service-name", service_name, "--desired-status", "RUNNING")["taskArns"]
+            if len(running) != 1:
+                raise SystemExit(f"Expected exactly one {name} task.")
+            tasks = aws(region, "ecs", "describe-tasks", "--cluster", cluster, "--tasks", *running)["tasks"]
+            if (len(tasks) != 1 or tasks[0].get("healthStatus") != "HEALTHY"
+                    or tasks[0].get("taskDefinitionArn") != config["tasks"][name]):
+                raise SystemExit(f"{name} is not healthy on the expected revision.")
         print(f"{name}: expected ECS revision running")
+
+
+def smoke(config):
+    services = set(config["services"]) - {"kafka", "debezium"}
+    if services not in ({"api", "auth", "bff", "rag"}, {"api", "auth", "bff", "rag", "ingestion", "gateway"}):
+        raise SystemExit("Apply the release and start services before smoke testing.")
+    check_services(config, config["services"])
     urls = tf_output("urls")
 
     def check(url, expected, method="GET", body=None):
@@ -167,7 +190,7 @@ def checked_stack():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["seed", "initialize", "migrate", "smoke"])
+    parser.add_argument("action", choices=["seed", "initialize", "migrate", "cdc-init", "smoke"])
     parser.add_argument("--google", action="store_true", help="Prompt for a dedicated Google OAuth client when seeding.")
     args = parser.parse_args()
     if args.google and args.action != "seed":
@@ -175,7 +198,7 @@ def main():
     config = checked_stack()
     if args.action == "seed":
         seed(config, args.google)
-    elif args.action in ("initialize", "migrate"):
+    elif args.action in ("initialize", "migrate", "cdc-init"):
         setup(config, args.action)
     else:
         smoke(config)

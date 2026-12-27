@@ -40,7 +40,8 @@ delete them manually. Both configuration roots are independent.
 ```bash
 export AWS_PROFILE=your-staging-profile
 export AWS_REGION=us-east-1
-export WEB_REPO=/absolute/path/to/commonplan-web
+export WEB_DIR=/absolute/path/to/commonplan-web
+export ARTIFACT_DIR=/absolute/path/to/private-release-artifacts
 export STACK_NAME=commonplan-key22
 export API_ORIGIN=https://api.staging.example.com
 
@@ -48,6 +49,7 @@ aws sts get-caller-identity
 cp deploy/aws/registry/staging.tfvars.example deploy/aws/registry/staging.tfvars
 cp deploy/aws/staging/staging.tfvars.example deploy/aws/staging/staging.tfvars
 # Edit both .tfvars files; account_id, region and name must agree.
+# For private CDC, select the optional profile below before the first staging plan.
 
 terraform -chdir=deploy/aws/registry init
 terraform -chdir=deploy/aws/registry plan -var-file=staging.tfvars
@@ -219,12 +221,63 @@ the staging NAT, Elastic IP, ALB, RDS, Valkey and ECR repositories are gone. Del
 the staging OAuth redirect/client if it is no longer needed. A task count of zero
 does not remove the ALB, NAT or database charges.
 
-## Offline checks
+## Optional private Kafka and Debezium
 
-The optional ingestion profile needs an existing reachable TLS Kafka broker, a Debezium
-connector for this database, and a pinned HTTPS TEI endpoint before enabling it. Configure
-logical replication and the connector separately; default staging does not provision them.
-The gateway image is embedding-only. MCP and Runpod are not deployed by this template.
+Use **only disposable fixtures**. Default staging creates neither service. For a fresh full
+rehearsal, set these values in `deploy/aws/staging/staging.tfvars` before step 2:
+
+```hcl
+enable_ingestion = true
+kafka_mode       = "fargate"
+debezium_mode    = "fargate"
+tei_openai_url   = "https://tei.example.com/v1" # replace with your pinned TEI endpoint
+```
+
+Leave `kafka_bootstrap` and `kafka_cdc_security_group_id` unset. The six application image
+digests remain unchanged. The gateway is embedding-only; generation, MCP and Runpod are not
+deployed. For a broker-only rehearsal set just `kafka_mode = "fargate"` and keep ingestion off.
+For external TLS Kafka retain both default modes and supply `kafka_bootstrap`; external CDC,
+logical replication and access to the source database remain operator-managed. An external CDC
+client of Fargate Kafka instead needs its dedicated `kafka_cdc_security_group_id` and separate
+RDS access. Do not mix it with the Fargate Debezium service.
+
+1. Review the first plan with desired counts at zero. The custom PostgreSQL 16 parameter
+   group enables `rds.logical_replication`. Use a fresh database; for an existing instance,
+   verify the parameter group is applied and schedule a reboot if pending. Never switch a
+   running stack between profiles as a routine release.
+2. Follow step 2. Seed the TEI key if required. The seed helper creates a separate CDC
+   password in Secrets Manager. Bootstrap checks `wal_level=logical` and grants the dedicated
+   `commonplan_cdc` login replication access. After API migration the schema owner grants
+   SELECT on `public.outbox_events` and creates an insert-only publication for that table.
+3. In step 3, after starting services and **before testing uploads**, run:
+
+```bash
+python3 deploy/aws/stagingctl.py cdc-init
+python3 deploy/aws/stagingctl.py smoke
+```
+
+The initializer checks both ECS revisions and health, then runs one private Fargate task.
+It registers `commonplan-outbox` with PUT and waits for both connector and task to report
+RUNNING. Repeating PUT can restart the connector; do not run it during normal app releases.
+Only this task can reach Connect on 8083. It has no database password. Connect resolves a
+single allowed environment variable injected by ECS; the connector config contains the
+reference, not the secret. No public listener or ALB route is added.
+
+4. Check the `debezium` and `ingestion` log streams. Upload a test document and edit an
+   issue. Verify `commonplan.knowledge.v1` processing and search for a unique phrase.
+   HTTP health alone does not prove delivery. Inspect the CloudWatch alarm for
+   `OldestReplicationSlotLag` (over 1 GiB for three minutes, no notification target).
+   Do not leave the replication slot idle: retained WAL can fill RDS. Tear down the entire
+   staging stack in the same session, rather than leaving stopped services and a live slot.
+
+Kafka and Debezium each use one 1 vCPU / 4 GiB private task. Fargate pulls pinned images
+from Docker Hub and Quay through NAT. Kafka is plaintext within restricted security groups,
+with one replica and temporary storage. A Debezium restart can recover from Kafka Connect
+topics if the broker survives. **Replacing the Kafka task loses messages, connector config
+and offsets.** A new connector registration cannot guarantee recovery. For this rehearsal,
+rebuild a fresh stack and repeat the test; application rollback does not restore Kafka data.
+
+## Offline checks
 
 ```bash
 terraform -chdir=deploy/aws/registry init -backend=false

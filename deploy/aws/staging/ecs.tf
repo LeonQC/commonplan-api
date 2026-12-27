@@ -4,12 +4,12 @@ resource "aws_ecs_cluster" "staging" {
 }
 
 locals {
-  secrets = {
+  secrets = merge({
     api  = aws_secretsmanager_secret.app["api"].arn
     auth = aws_secretsmanager_secret.app["auth"].arn
     bff  = aws_secretsmanager_secret.app["bff"].arn
     rag  = aws_secretsmanager_secret.app["rag"].arn
-  }
+  }, local.fargate_cdc ? { debezium = aws_secretsmanager_secret.app["debezium"].arn } : {})
   master_secret = aws_db_instance.staging.master_user_secret[0].secret_arn
   trust = jsonencode({
     Version   = "2012-10-17"
@@ -76,8 +76,8 @@ locals {
       RAG_ANSWER_PROVIDER = "extractive"
     })
     ingestion = merge(local.db_env.api, local.model_env, {
-      EVENT_BUS_BOOTSTRAP_SERVERS    = var.kafka_bootstrap
-      EVENT_BUS_SECURITY_PROTOCOL    = "SSL"
+      EVENT_BUS_BOOTSTRAP_SERVERS    = local.fargate_kafka ? local.kafka_address : var.kafka_bootstrap
+      EVENT_BUS_SECURITY_PROTOCOL    = local.fargate_kafka ? "PLAINTEXT" : "SSL"
       OBJECT_STORAGE_DRIVER          = "s3"
       OBJECT_STORAGE_BUCKET          = aws_s3_bucket.attachments.id
       OBJECT_STORAGE_REGION          = var.region
@@ -141,13 +141,13 @@ locals {
     bootstrap = {
       image_key = "api", role_key = "bootstrap", port = null,
       env       = { POSTGRES_HOST = aws_db_instance.staging.address },
-      secrets = {
+      secrets = merge({
         MASTER_PASSWORD        = "${local.master_secret}:password::"
         API_DATABASE_PASSWORD  = "${local.secrets.api}:database_password::"
         AUTH_DATABASE_PASSWORD = "${local.secrets.auth}:database_password::"
         BFF_DATABASE_PASSWORD  = "${local.secrets.bff}:database_password::"
         RAG_DATABASE_PASSWORD  = "${local.secrets.rag}:database_password::"
-      },
+      }, local.fargate_cdc ? { CDC_DATABASE_PASSWORD = "${local.secrets.debezium}:database_password::" } : {}),
       command = ["python", "-c", file("${path.module}/bootstrap.py")]
     }
     api-migrate = {
@@ -157,7 +157,7 @@ locals {
     }
     grants = {
       image_key = "api", role_key = "api", port = null,
-      env       = local.db_env.api, secrets = local.db_password.api,
+      env       = merge(local.db_env.api, { ENABLE_CDC = tostring(local.fargate_cdc) }), secrets = local.db_password.api,
       command   = concat(local.launch, ["python", "-c", file("${path.module}/grants.py")])
     }
     auth-migrate = {
@@ -176,8 +176,8 @@ locals {
       env       = local.service_env.gateway, secrets = local.service_secrets.gateway,
       command   = ["--config", "/app/config.yaml", "--port", "4000"]
     }
-  } : {})
-  role_secrets = {
+  } : {}, local.kafka_tasks, local.cdc_tasks)
+  role_secrets = merge({
     api       = [local.secrets.api]
     auth      = [local.secrets.auth]
     bff       = [local.secrets.bff]
@@ -185,11 +185,11 @@ locals {
     gateway   = [local.secrets.rag]
     ingestion = [local.secrets.rag, local.secrets.api]
     bootstrap = concat(values(local.secrets), [local.master_secret])
-  }
+  }, local.fargate_cdc ? { debezium = [local.secrets.debezium] } : {})
 }
 
 resource "aws_iam_role" "execution" {
-  for_each           = toset(keys(local.role_secrets))
+  for_each           = setunion(toset(keys(local.role_secrets)), toset(keys(local.kafka_tasks)), toset(keys(local.cdc_tasks)))
   name_prefix        = "${var.name}-${each.key}-"
   assume_role_policy = local.trust
   depends_on         = [terraform_data.guardrails]
@@ -232,8 +232,8 @@ resource "aws_ecs_task_definition" "task" {
   family                   = "${var.name}-${each.key}"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
-  cpu                      = each.key == "ingestion" ? 2048 : 512
-  memory                   = each.key == "ingestion" ? 8192 : 1024
+  cpu                      = each.key == "ingestion" ? 2048 : contains(["kafka", "debezium"], each.key) ? 1024 : 512
+  memory                   = each.key == "ingestion" ? 8192 : contains(["kafka", "debezium"], each.key) ? 4096 : 1024
   execution_role_arn       = aws_iam_role.execution[each.value.role_key].arn
   task_role_arn            = contains(["api", "ingestion"], each.key) ? aws_iam_role.api.arn : null
   runtime_platform {
@@ -242,10 +242,22 @@ resource "aws_ecs_task_definition" "task" {
   }
   container_definitions = jsonencode([{
     name      = each.key
-    image     = var.images[each.value.image_key]
+    image     = each.key == "kafka" ? local.kafka_image : each.key == "debezium" ? local.debezium_image : var.images[each.value.image_key]
     essential = true
     command   = each.value.command
-    healthCheck = contains(["api", "bff", "auth", "rag"], each.key) ? {
+    healthCheck = each.key == "kafka" ? {
+      command     = ["CMD-SHELL", "KAFKA_HEAP_OPTS='-Xms32m -Xmx128m' /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092 >/dev/null"]
+      interval    = 30
+      timeout     = 15
+      retries     = 3
+      startPeriod = 90
+      } : each.key == "debezium" ? {
+      command     = ["CMD", "curl", "--fail", "--silent", "--output", "/dev/null", "http://127.0.0.1:8083/connectors"]
+      interval    = 15
+      timeout     = 5
+      retries     = 4
+      startPeriod = 120
+      } : contains(["api", "bff", "auth", "rag"], each.key) ? {
       command     = ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${each.value.port}/health', timeout=3)"]
       interval    = 15
       timeout     = 5
@@ -274,17 +286,18 @@ resource "aws_ecs_task_definition" "task" {
 }
 
 resource "aws_ecs_service" "app" {
-  for_each                           = { for name, port in local.ports : name => port if var.images != null }
-  name                               = "${var.name}-${each.key}"
-  cluster                            = aws_ecs_cluster.staging.id
-  task_definition                    = aws_ecs_task_definition.task[each.key].arn
-  launch_type                        = "FARGATE"
-  platform_version                   = "1.4.0"
-  desired_count                      = var.start_services ? 1 : 0
-  wait_for_steady_state              = true
-  health_check_grace_period_seconds  = contains(keys(local.public_ports), each.key) ? 60 : null
-  deployment_maximum_percent         = 200
-  deployment_minimum_healthy_percent = 100
+  for_each                          = { for name, port in local.ports : name => port if var.images != null }
+  name                              = "${var.name}-${each.key}"
+  cluster                           = aws_ecs_cluster.staging.id
+  task_definition                   = aws_ecs_task_definition.task[each.key].arn
+  launch_type                       = "FARGATE"
+  platform_version                  = "1.4.0"
+  desired_count                     = var.start_services ? 1 : 0
+  wait_for_steady_state             = true
+  health_check_grace_period_seconds = contains(keys(local.public_ports), each.key) ? 60 : null
+  # Do not overlap single-node broker or Connect assignments under one private DNS name.
+  deployment_maximum_percent         = contains(["kafka", "debezium"], each.key) ? 100 : 200
+  deployment_minimum_healthy_percent = contains(["kafka", "debezium"], each.key) ? 0 : 100
 
   deployment_circuit_breaker {
     enable   = true
@@ -313,7 +326,12 @@ resource "aws_ecs_service" "app" {
     }
   }
 
-  depends_on = [aws_lb_listener_rule.bff, aws_lb_listener_rule.auth, aws_route_table_association.private]
+  depends_on = [
+    aws_lb_listener_rule.bff, aws_lb_listener_rule.auth, aws_route_table_association.private,
+    aws_vpc_security_group_egress_rule.cdc_private, aws_vpc_security_group_egress_rule.cdc_https,
+    aws_vpc_security_group_ingress_rule.internal, aws_vpc_security_group_ingress_rule.postgres,
+    aws_vpc_security_group_egress_rule.tasks,
+  ]
 }
 
 output "urls" {
